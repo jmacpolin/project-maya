@@ -992,10 +992,19 @@ def read_json(path: Path) -> dict:
         return {}
 
 
+def config_dir() -> Path:
+    """Where Maya keeps its configs (maya-*.json) and what goes with them - each one's log and start script, the
+    dashboard's settings beside it, the setup's log, --bench's and --report's files: this folder, or MAYA_CONFIG_DIR -
+    for a Maya folder that is read-only or replaced as a whole (a container image), with the configs on a volume of
+    their own."""
+    d = os.environ.get("MAYA_CONFIG_DIR")
+    return Path(d).expanduser().resolve() if d else ROOT
+
+
 def configs() -> list:
     """The installed models' configs, the most recently used first - not the dashboard's settings the server keeps
     beside each (<config>.shared-settings.json), which a restart took for a config of the CUDA backend."""
-    return sorted((p for p in ROOT.glob("maya-*.json") if not p.name.endswith(".shared-settings.json")),
+    return sorted((p for p in config_dir().glob("maya-*.json") if not p.name.endswith(".shared-settings.json")),
                   key=lambda p: p.stat().st_mtime, reverse=True)
 
 
@@ -1426,6 +1435,77 @@ def vs_2026(vcvars) -> bool:
     return vcvars is not None and any(p.isdigit() and 18 <= int(p) < 1000 for p in PureWindowsPath(str(vcvars)).parts)
 
 
+def linux_rocm() -> Path:
+    """The ROCm the HIP engine is compiled with on Linux - ROCM_PATH, else /opt/rocm, else the newest /opt/rocm-X.Y.Z,
+    else a distribution's own packages under /usr - checked for its compiler, hipBLAS and a C++ compiler (ROCm 7;
+    6.x only with MAYA_HIP_ALLOW_ROCM6=1)."""
+    root = Path(os.environ.get("ROCM_PATH") or "/opt/rocm")
+    if not os.environ.get("ROCM_PATH") and not root.exists():
+        # versioned installs without the /opt/rocm link (e.g. /opt/rocm-7.2.2): the newest one
+        versions = sorted(Path("/opt").glob("rocm-[0-9]*"),
+                          key=lambda p: [int(x) for x in re.findall(r"\d+", p.name)])
+        if versions:
+            root = versions[-1]
+        elif (Path("/usr/bin/hipcc").exists() and hip_clang(Path("/usr")) is not None):
+            root = Path("/usr")   # a distribution's own ROCm packages (Fedora's: /usr/lib64/rocm/llvm, lib64)
+    root = root.resolve()
+    clang = hip_clang(root)
+    if (clang is None or clang.parent == root / "bin"
+            or not any(list((root / d).glob("libhipblas.so*"))
+                       for d in ("lib", "lib64", *(q.relative_to(root) for q in (root / "lib").glob("*-linux-gnu"))))):
+        fail("ROCm's HIP compiler and hipBLAS are required", "install ROCm 7, or set ROCM_PATH to its root")
+    if tool_version(str(root / "bin/hipcc")) < (7, 0):
+        if os.environ.get("MAYA_HIP_ALLOW_ROCM6") != "1":
+            fail("Maya's HIP port requires ROCm 7 or newer",
+                 "or set MAYA_HIP_ALLOW_ROCM6=1 to try a ROCm 6.x (untested, e.g. a distribution's packages)")
+        warn("ROCm older than 7 (MAYA_HIP_ALLOW_ROCM6=1): untested, the build or the engine may fail")
+    if not shutil.which("c++"):
+        fail("a C++ compiler is needed", "Ubuntu/Debian: sudo apt install build-essential")
+    return root
+
+
+def hip_build_pc(a) -> dict:
+    """--hip-archs: what check_hip_pc gives a build, for these architectures instead of the GPUs found here - none
+    needed (a container image's build; its maya.py --setup later finds the engines compiled for the cards it sees)."""
+    if WIN or not sys.platform.startswith("linux"):
+        fail("--hip-archs builds on Linux (on Windows the setup compiles for the GPUs it finds)")
+    archs = sorted({x.strip() for x in str(a.hip_archs).split(",") if x.strip()})
+    known = HIP_ARCHS + HIP_ARCHS_UNVALIDATED + HIP_ARCHS_WAVE64
+    bad = [x for x in archs if x not in known]
+    if not archs or bad:
+        fail(f"--hip-archs {a.hip_archs}: Maya's HIP build takes {', '.join(known)}")
+    root = linux_rocm()
+    ok(f"compiling for {', '.join(archs)} (--hip-archs, no GPU needed); ROCm: {root}")
+    select_build_backend("hip")
+    return {"backend": "hip", "gpus": [], "archs": archs, "rocm": str(root),
+            "amd_found": []}                           # (no GPU here: no other installed model's archs to add)
+
+
+def build_only(a) -> int:
+    """--build-only: steps 3 and 4 alone - the Python packages, llama.cpp's source and every engine of ENGINE_TARGETS
+    (maya: GLM-5.3-Flash, GLM-5.3 and Qwen; maya-ds4: DeepSeek; maya-mm3: MiniMax; maya-hy4: Hy4-Flash; maya-ik2:
+    Inkling 2; maya-ling: Ling) in one build - then exit: no model and no config.  HIP: for the GPUs found here, or
+    with --hip-archs for those architectures on a machine without them.  The stamp it writes names every engine, so a
+    later setup on the cards finds its own compiled already."""
+    if a.backend != "hip":
+        fail("--build-only compiles the HIP engines: --backend hip (with --hip-archs gfx1030 on a machine without the "
+             f"cards); for NVIDIA run {ME} --setup")
+    pc = hip_build_pc(a) if a.hip_archs else check_hip_pc(a)
+    llama = tools_step(a)
+    step(4, "the engines")
+    src = S.source_hash(S.ENGINE_SOURCES)
+    meta = read_json(STAMP)
+    if (not a.rebuild and meta.get("backend") == "hip" and meta.get("src") == src
+            and set(pc["archs"]) <= set(meta.get("archs") or []) and meta.get("rocm") == pc["rocm"]
+            and set(ENGINE_TARGETS) <= set(meta.get("targets") or []) and all(exe_for_target(t).exists()
+                                                                               for t in ENGINE_TARGETS)):
+        ok("HIP engines already compiled: " + ", ".join(str(exe_for_target(t)) for t in ENGINE_TARGETS))
+    else:
+        compile_engine_hip(pc, llama, src, target=ENGINE_TARGETS[0], also=ENGINE_TARGETS[1:])
+    ok(f"built: {', '.join(str(exe_for_target(t)) for t in ENGINE_TARGETS)} ({', '.join(pc['archs'])})")
+    return 0
+
+
 def check_hip_pc(a, installed=False, text_only=True) -> dict:
     """a.gpus_before: the GPUs this model's config ran on - a setup again without --gpu / --gpus keeps them."""
     if not WIN and (not sys.platform.startswith("linux") or S.is_wsl()):
@@ -1499,28 +1579,7 @@ def check_hip_pc(a, installed=False, text_only=True) -> dict:
         if hipcc is not None and tool_version(str(hipcc)) < (7, 0):
             fail("Maya's HIP port requires ROCm 7 or newer")
     else:
-        root = Path(os.environ.get("ROCM_PATH") or "/opt/rocm")
-        if not os.environ.get("ROCM_PATH") and not root.exists():
-            # versioned installs without the /opt/rocm link (e.g. /opt/rocm-7.2.2): the newest one
-            versions = sorted(Path("/opt").glob("rocm-[0-9]*"),
-                              key=lambda p: [int(x) for x in re.findall(r"\d+", p.name)])
-            if versions:
-                root = versions[-1]
-            elif (Path("/usr/bin/hipcc").exists() and hip_clang(Path("/usr")) is not None):
-                root = Path("/usr")   # a distribution's own ROCm packages (Fedora's: /usr/lib64/rocm/llvm, lib64)
-        root = root.resolve()
-        clang = hip_clang(root)
-        if (clang is None or clang.parent == root / "bin"
-                or not any(list((root / d).glob("libhipblas.so*"))
-                           for d in ("lib", "lib64", *(q.relative_to(root) for q in (root / "lib").glob("*-linux-gnu"))))):
-            fail("ROCm's HIP compiler and hipBLAS are required", "install ROCm 7, or set ROCM_PATH to its root")
-        if tool_version(str(root / "bin/hipcc")) < (7, 0):
-            if os.environ.get("MAYA_HIP_ALLOW_ROCM6") != "1":
-                fail("Maya's HIP port requires ROCm 7 or newer",
-                     "or set MAYA_HIP_ALLOW_ROCM6=1 to try a ROCm 6.x (untested, e.g. a distribution's packages)")
-            warn("ROCm older than 7 (MAYA_HIP_ALLOW_ROCM6=1): untested, the build or the engine may fail")
-        if not shutil.which("c++"):
-            fail("a C++ compiler is needed", "Ubuntu/Debian: sudo apt install build-essential")
+        root = linux_rocm()
     cpu, avx2, avx512 = S.cpu_info()
     if not avx2:
         # as on CUDA (#32): the CPU expert lane falls back to ggml's own kernels (src/kernels/cpu/expert_layout.cpp)
@@ -5531,11 +5590,11 @@ def write_run_script(cfg_path: Path, port: int) -> Path:
     dashboard), else (--plain, or no terminal: a service) the server's text as it prints."""
     cmd = [sys.executable, str(HERE / "maya.py"), "--config", str(cfg_path), "--port", str(port)]
     if WIN:
-        script = ROOT / f"run-{cfg_path.stem}.bat"
+        script = cfg_path.parent / f"run-{cfg_path.stem}.bat"
         script.write_text(f'@echo off\r\nrem starts the Project Maya dashboard and API (written by maya.py; {ME} does '
                           f'the same)\r\ncd /d "{ROOT}" || exit /b 1\r\n{cmdline(cmd)} %*\r\n', encoding="utf-8")
         return script
-    script = ROOT / f"run-{cfg_path.stem}.sh"
+    script = cfg_path.parent / f"run-{cfg_path.stem}.sh"
     script.write_text("#!/bin/sh\n# starts the Project Maya dashboard and API (written by maya.py; ./maya.sh does the "
                       "same)\ncd " + shlex.quote(str(ROOT)) + " || exit 1\nexec " + shlex.join(cmd) + ' "$@"\n',
                       encoding="utf-8")
@@ -5619,7 +5678,7 @@ def g53_defaults(choice: tuple | None, quant: str) -> tuple:
 
 def glm_config_path(pc: dict, quant: str) -> Path:
     """The config write_config writes for `quant` on this PC's backend (and keeps settings from, when it is there)."""
-    return ROOT / f"maya-{quant.lower()}{({'hip': '-hip', 'metal': '-metal', 'intel': '-intel'}.get(pc.get('backend'), ''))}.json"
+    return config_dir() / f"maya-{quant.lower()}{({'hip': '-hip', 'metal': '-metal', 'intel': '-intel'}.get(pc.get('backend'), ''))}.json"
 
 
 # the environment settings the GLM setup itself writes (or leaves out) by the PC and GPUs chosen - a setup again works
@@ -5745,6 +5804,7 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
     if pc.get("backend") == "intel":                   # (GLM-5.3-Flash on an Arc card: intel_glm_config)
         env = intel_glm_config(cfg, env)
     cfg_path = glm_config_path(pc, quant)
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)   # (MAYA_CONFIG_DIR: a folder that may not be there yet)
     old_cfg = read_json(cfg_path)
     same_service = same_cuda_flash_service(old_cfg, cfg)
     # the config before's own variables (set by hand, on the Models page or with --env then) stay, as the DeepSeek,
@@ -6685,7 +6745,7 @@ def q4x_calibration(cfg_path: Path, why: str = "") -> bool | None:
     say()
     say(f"  Checking the CPU lane's 4-bit expert copies on this PC{f' ({why})' if why else ''}: a few answers, the model")
     say("  loads once (a few minutes) ...")
-    log_path = ROOT / "maya-q4x-calibration.log"
+    log_path = config_dir() / "maya-q4x-calibration.log"
     done = False
 
     def said() -> str:
@@ -7907,9 +7967,9 @@ def after_server(rc: int, a) -> int:
     backend, config = a.backend, getattr(a, "config", None)
     # the Models page: another model to start (a switch), or this one with its new engine settings - the server's
     # note says which config, on the port it listened on (so the page finds it again)
-    note = read_json(ROOT / SWITCH_FILE) if rc == RESTART_EXIT else {}
+    note = read_json(config_dir() / SWITCH_FILE) if rc == RESTART_EXIT else {}
     try:
-        (ROOT / SWITCH_FILE).unlink()
+        (config_dir() / SWITCH_FILE).unlink()
     except OSError:
         pass
     why = None
@@ -8037,8 +8097,9 @@ def rocm_report(rocm: Path) -> str:
 
 
 def report(version: str, backend: str | None = None, cfg_path: Path | None = None) -> int:
-    """--report: maya-report.txt in the Maya folder - this PC, the installed setup and the engine log's speed lines,
-    for a bug or speed report.  Nothing is sent anywhere; the home folder is written as ~ and API keys are left out."""
+    """--report: maya-report.txt beside the configs (config_dir()) - this PC, the installed setup and the engine log's
+    speed lines, for a bug or speed report.  Nothing is sent anywhere; the home folder is written as ~ and API keys are
+    left out."""
     home = str(Path.home())
     lines = []
     have = [cfg_path] if cfg_path is not None else configs()
@@ -8133,10 +8194,10 @@ def report(version: str, backend: str | None = None, cfg_path: Path | None = Non
             add(f"Engine log {log.name}: the last 25 lines", "\n".join(text[-25:]))
         else:
             add(f"Engine log {log.name}", "not written yet (start Maya once and ask it something)")
-    bench_txt = ROOT / "maya-bench.txt"
+    bench_txt = config_dir() / "maya-bench.txt"
     if bench_txt.exists():
         add("Benchmark (maya-bench.txt, from --bench)", bench_txt.read_text(encoding="utf-8", errors="replace"))
-    out = ROOT / "maya-report.txt"
+    out = config_dir() / "maya-report.txt"
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     say()
     ok(f"written: {out}")
@@ -8339,7 +8400,7 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
             prompts, warm, chats = {}, chats[-1], chats[:MB.SMOKE_ANSWERS]
         else:
             prompts, warm = MB.plan_prompts(tok.encode(bench_prompt_text(text_ref)), ctx)
-        start = lambda c, cmd, env, tag: (cmd, env, c.get("cwd") or str(ROOT), ROOT / f"maya-bench{tag}.log")  # noqa
+        start = lambda c, cmd, env, tag: (cmd, env, c.get("cwd") or str(ROOT), config_dir() / f"maya-bench{tag}.log")  # noqa
         here = start(cfg, [cfg["exe"], "--serve"] + SV.engine_args(cfg), SV.child_env(cfg), "")
         found = [] if backend == "cpu" else S.amd_gpus() if backend == "hip" else S.intel_gpus() \
             if backend == "intel" else S.gpus()
@@ -8352,13 +8413,13 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
         base = {"machine": socket.gethostname().split(".")[0], "gpus": gpu_text, "driver": driver,
                 "model": bench_model_name(cfg), "date": time.strftime("%Y-%m-%d")}
         choices = MB.choice_files(ROOT, cfg) if tokens_file else {}   # (the saved per-PC choices this run starts from)
-        MB.clean_kept_logs(ROOT)                 # (each round's engine log is kept in .bench-logs: this run's only)
+        MB.clean_kept_logs(config_dir())                 # (each round's engine log is kept in .bench-logs: this run's only)
         info = (args, cfg.get("env") or {}, config_family(cfg))
         if not compare:
             before = MB.learned_listing(ROOT, cfg)
             run = MB.run_session(here, chats, prompts, warm, "", say,
                                  MB.SMOKE_TOKENS if smoke else MB.DECODE_TOKENS,
-                                 keep=ROOT / MB.KEEP_DIR / "this-r1.log", drafting_info=info)
+                                 keep=config_dir() / MB.KEEP_DIR / "this-r1.log", drafting_info=info)
             runs = {"this": [run]}
             res = MB.summarize([run], prompts)
             drafting = MB.drafting_choice(args, cfg.get("env") or {}, run["engine_lines"], res["answers"],
@@ -8379,7 +8440,7 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
             records = [MB.record_line(rec)]
             if smoke and any(a["produced"] == 0 for a in run["answers"]):
                 fail("the model answered nothing (0 tokens) in the smoke run",
-                     f"its log: {ROOT / 'maya-bench.log'}")
+                     f"its log: {config_dir() / 'maya-bench.log'}")
             if smoke:                            # (not the standard: no result line, the answers are what it is for)
                 lines = [lines[0].replace(" benchmark, ", " smoke run, ")] + lines[1:3] + [
                     f"{len(run['answers'])} answers of up to {MB.SMOKE_TOKENS} tokens (greedy, thinking off): " +
@@ -8404,13 +8465,13 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     finally:
         MB.release_locks(locks, note)
         watch.close()                            # (a thermal stop ends the run here with status 90)
-    out = ROOT / "maya-bench.txt"
-    stats = speed_lines((ROOT / "maya-bench.log").read_text(encoding="utf-8", errors="replace").splitlines()) \
-        if (ROOT / "maya-bench.log").exists() else []
+    out = config_dir() / "maya-bench.txt"
+    stats = speed_lines((config_dir() / "maya-bench.log").read_text(encoding="utf-8", errors="replace").splitlines()) \
+        if (config_dir() / "maya-bench.log").exists() else []
     out.write_text("\n".join(lines + records + ["", "engine lines:"] +
                              [x.replace(str(Path.home()), "~") for x in stats[-40:]]) + "\n", encoding="utf-8")
     if records:
-        with open(ROOT / MB.RESULTS_FILE, "a", encoding="utf-8") as f:
+        with open(config_dir() / MB.RESULTS_FILE, "a", encoding="utf-8") as f:
             f.write("\n".join(records) + "\n")
     say()
     for x in lines + [""] + records:
@@ -8479,7 +8540,7 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
                 say(f"  round {r + 1} of {rounds}: {side} build")
                 runs[side].append(MB.run_session(here if side == "this" else there, chats, prompts, warm,
                                                  f"[{side}] ", say,
-                                                 keep=ROOT / MB.KEEP_DIR / f"{side}-r{r + 1}.log",
+                                                 keep=config_dir() / MB.KEEP_DIR / f"{side}-r{r + 1}.log",
                                                  drafting_info=(args, cfg.get("env") or {}, config_family(cfg))))
                 if r == 0 and side == "this":
                     learned = learned.adopt(cfg)  # (learned at a first start: kept, so no later round learns again)
@@ -9732,8 +9793,8 @@ def ds4_config_path(pc: dict, quant: str) -> Path:
     side (two used to share the one name, and the second's setup took the first off the Models page - its files then
     "files no model uses").  A quant that has a config of its own keeps it."""
     suffix = "-hip" if pc.get("backend") == "hip" else ""
-    legacy = ROOT / f"maya-ds4{suffix}.json"
-    own = ROOT / f"maya-{Q.setup_id('deepseek', quant) or 'deepseek-' + quant}{suffix}.json"
+    legacy = config_dir() / f"maya-ds4{suffix}.json"
+    own = config_dir() / f"maya-{Q.setup_id('deepseek', quant) or 'deepseek-' + quant}{suffix}.json"
     if own.exists():
         return own
     # (a config without the setup's record - written by hand - is no other quant's: the setup writes it, as before)
@@ -9751,7 +9812,8 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     port = a.port or 8080
     hip = pc.get("backend") == "hip"
     cfg_path = ds4_config_path(pc, quant)
-    old = read_json(cfg_path if cfg_path.exists() else ROOT / ("maya-ds4-hip.json" if hip else "maya-ds4.json"))
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)   # (MAYA_CONFIG_DIR: a folder that may not be there yet)
+    old = read_json(cfg_path if cfg_path.exists() else config_dir() / ("maya-ds4-hip.json" if hip else "maya-ds4.json"))
     # --tp is the tensor-parallel group: two equal GPUs per group (a GPU without an equal neighbour runs
     # its layers alone).  On one GPU that group must be the GPU itself: with --tp 2 the prompt path falls
     # back to 16-token windows, and the chunked path (--threads on there) is what makes prompts fast.
@@ -10359,10 +10421,11 @@ def write_config_mm3(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     port = a.port or 8080
     hip = pc.get("backend") == "hip"   # (AMD: a GGUF quant - a config of its own, as DeepSeek's)
     suffix = "-hip" if hip else ""
-    legacy = ROOT / f"maya-mm3{suffix}.json"
-    cfg_path = ROOT / f"{Q.config_stem('minimax', quant) or 'maya-mm3'}{suffix}.json"
+    legacy = config_dir() / f"maya-mm3{suffix}.json"
+    cfg_path = config_dir() / f"{Q.config_stem('minimax', quant) or 'maya-mm3'}{suffix}.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)   # (MAYA_CONFIG_DIR: a folder that may not be there yet)
     if own:   # (a folder of your own: a config of its own, named after the folder - the pinned quant's stays as it is)
-        cfg_path = ROOT / f"maya-{re.sub(r'[^a-z0-9._-]+', '-', d.name.lower()).strip('-') or 'mm3-own'}{suffix}.json"
+        cfg_path = config_dir() / f"maya-{re.sub(r'[^a-z0-9._-]+', '-', d.name.lower()).strip('-') or 'mm3-own'}{suffix}.json"
     old = read_json(cfg_path) if cfg_path.exists() else {} if own else read_json(legacy)
     moved = not own and cfg_path != legacy and (old.get("installer") or {}).get("mm3_quant") == quant and \
         not cfg_path.exists()
@@ -10467,7 +10530,7 @@ def write_config_mm3(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         shared = legacy.with_suffix(".shared-settings.json")
         if shared.exists() and not cfg_path.with_suffix(".shared-settings.json").exists():
             shared.replace(cfg_path.with_suffix(".shared-settings.json"))
-        for p in (legacy, ROOT / f"run-{legacy.stem}.{'bat' if WIN else 'sh'}"):
+        for p in (legacy, legacy.parent / f"run-{legacy.stem}.{'bat' if WIN else 'sh'}"):
             p.unlink(missing_ok=True)
         ok(f"{legacy.name} (this quant's config before) is now {cfg_path.name}")
     if MM3_PROFILE.exists():
@@ -11793,7 +11856,8 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     step(8, "the configuration and the start script")
     port = a.port or 8080
     fit = fit or {"layout": HY4_STANDARD, "args": []}
-    cfg_path = ROOT / f"{Q.config_stem('hy4', quant)}.json"
+    cfg_path = config_dir() / f"{Q.config_stem('hy4', quant)}.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)   # (MAYA_CONFIG_DIR: a folder that may not be there yet)
     old = read_json(cfg_path) if cfg_path.exists() else {}
     # (--tp auto, the engine's default: tensor parallel over the largest group of equal GPUs, the fastest GPU holding
     #  the head and the drafts; the layers split where no group fits.  No --gpus: the server shows the engine only the
@@ -12502,7 +12566,8 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     step(8, "the configuration and the start script")
     port = a.port or 8080
     hip = pc.get("backend") == "hip"
-    cfg_path = ROOT / f"{Q.config_stem('qwen', quant)}{'-hip' if hip else ''}.json"
+    cfg_path = config_dir() / f"{Q.config_stem('qwen', quant)}{'-hip' if hip else ''}.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)   # (MAYA_CONFIG_DIR: a folder that may not be there yet)
     old = read_json(cfg_path)
     profile = pack / "expert-profile.bin"
     # the Qwen path: the pack, the model file for its native weights and its n-gram table, decode windows of up to 4
@@ -12614,7 +12679,7 @@ def qwen_draft_calibration(cfg_path: Path) -> bool | None:
     say()
     say("  Measuring the MTP drafter on this PC: one answer written with and without it (the model loads twice,")
     say("  a few minutes) ...")
-    with open(ROOT / "maya-mtp-calibration.log", "w", encoding="utf-8") as log, thermal_watch(cfg):
+    with open(config_dir() / "maya-mtp-calibration.log", "w", encoding="utf-8") as log, thermal_watch(cfg):
         off = qwen_decode_rate(dict(cfg, args=args), ids, ["--mtp-max-t", "1"], log)
         on = qwen_decode_rate(dict(cfg, args=args), ids, [], log)
     if off is None or on is None:
@@ -13083,7 +13148,8 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     step(8, "the configuration and the start script")
     port = a.port or 8080
     small = ik2_small(a)                               # (Inkling-2-Small: maya-inkling-2-small.json, its own)
-    cfg_path = ROOT / f"{Q.config_stem('ik2', Q.IK2_SMALL_QUANT if small else Q.IK2_QUANT)}.json"
+    cfg_path = config_dir() / f"{Q.config_stem('ik2', Q.IK2_SMALL_QUANT if small else Q.IK2_QUANT)}.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)   # (MAYA_CONFIG_DIR: a folder that may not be there yet)
     old = read_json(cfg_path)
     args = ["--model", str(gguf), "--max-context", str(ctx)]
     ngpu = len(pc.get("gpus") or []) if pc.get("backend") != "hip" else 1
@@ -13549,7 +13615,8 @@ def write_config_ling(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, 
     generation_config.json: tools/maya_quants.py).  Disk restore points stay off unless the config before named a
     --restore-dir."""
     step(8, "the configuration and the start script")
-    cfg_path = ROOT / f"{Q.config_stem('ling', key)}.json"
+    cfg_path = config_dir() / f"{Q.config_stem('ling', key)}.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)   # (MAYA_CONFIG_DIR: a folder that may not be there yet)
     before = {str(cfg_path): cfg_path.read_text(encoding="utf-8-sig")} if cfg_path.exists() else {}
     old = read_json(cfg_path) if cfg_path.exists() else {}
     gpus = [int(g["index"]) for g in pc["gpus"]]
@@ -13953,7 +14020,8 @@ def write_config_qwen4moe(a, pc: dict, meta: dict, first: Path, tok: Path, ctx: 
     sampling and effort every setup (tools/maya_quants.py).  files: the options' files ({"table", "mtp", "mmproj"},
     None where off)."""
     step(8, "the configuration and the start script")
-    cfg_path = ROOT / f"{Q4S.config_stem(key)}.json"
+    cfg_path = config_dir() / f"{Q4S.config_stem(key)}.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)   # (MAYA_CONFIG_DIR: a folder that may not be there yet)
     before = {str(cfg_path): cfg_path.read_text(encoding="utf-8-sig")} if cfg_path.exists() else {}
     old = read_json(cfg_path) if cfg_path.exists() else {}
     gpus = [int(g["index"]) for g in pc.get("gpus") or []]
@@ -14375,6 +14443,12 @@ def main() -> int:
                                             "than your CUDA accepts)")
     ap.add_argument("--llama-dir", help="a llama.cpp checkout at the pinned commit, instead of downloading its source")
     ap.add_argument("--rebuild", action="store_true", help="compile the engine again")
+    ap.add_argument("--build-only", action="store_true",
+                    help="HIP: only the Python packages, llama.cpp's source and every engine (GLM's, DeepSeek's, "
+                         "MiniMax's, Hy4-Flash's, Inkling 2's, Ling's), then exit - no model, no config")
+    ap.add_argument("--hip-archs", metavar="LIST",
+                    help="with --build-only: compile for these AMD architectures (e.g. gfx1030) instead of the GPUs "
+                         "found here - none needed (a container image's build)")
     ap.add_argument("--full-build-output", action="store_true",
                     help="every line of the compilers on the screen (default: one progress line per compile step, "
                          "the rest in build-engine.log / build-vision.log; MAYA_BUILD_OUTPUT=full does the same)")
@@ -14454,6 +14528,10 @@ def main() -> int:
         os.execve("/bin/sh", ["/bin/sh", str(HERE / "maya.sh"), *sys.argv[1:]], dict(os.environ, MAYA_SH="1"))
     version = maya_version()
     say(f"Project Maya v{version} - GLM-5.3-Flash, {DS4}, {MM3} or {HY4} on your own GPU(s).")
+    if a.hip_archs and not a.build_only:
+        ap.error("--hip-archs goes with --build-only (a setup compiles for the GPUs it uses)")
+    if a.build_only:
+        return build_only(a)
     if a.report:
         return report(version, a.backend, a.config)
     if a.import_model:
@@ -14609,7 +14687,8 @@ def main() -> int:
     rc = None                                          # the server's exit code, when it ran on the setup's screen
     if setup_screen(a):
         import setup_tui
-        cfg_path, rc = setup_tui.run(lambda: set_up_and_serve(a, prev), version, ROOT / "maya-setup.log",
+        config_dir().mkdir(parents=True, exist_ok=True)   # (MAYA_CONFIG_DIR: the setup's log goes there first)
+        cfg_path, rc = setup_tui.run(lambda: set_up_and_serve(a, prev), version, config_dir() / "maya-setup.log",
                                      ME) or (None, None)
     else:
         cfg_path = set_up(a, prev)
