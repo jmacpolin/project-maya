@@ -64,6 +64,7 @@ Nothing is installed system-wide: a missing tool is reported with the command th
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -93,6 +94,7 @@ import maya_bench as MB  # noqa: E402  --bench: the speed-test standard (one ses
 import calibrate_mm3_prefill as CPF  # noqa: E402  MiniMax's: how this PC reads prompts fastest (chunk, GEMMs)
 from serve import glm_dsa_product as G53  # noqa: E402  GLM-5.3 (744B, glm-dsa)
 from serve import glm_link as GL  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
+from serve import thermal as TH  # noqa: E402  MAYA_THERMAL_ABORT_C: the engine runs stop at a GPU temperature
 from strata import maya_sync  # noqa: E402  (tools/strata/) a glm-dsa pack's expert profile and drafting
 
 WIN = S.WIN
@@ -5559,6 +5561,39 @@ def busy_skip(cfg: dict, asked: bool, name: str, gpus: str, tail: str) -> bool:
     return True
 
 
+@contextlib.contextmanager
+def thermal_watch(cfg: dict):
+    """MAYA_THERMAL_ABORT_C (serve/thermal.py) for an engine run of maya.py's own - --bench and the tunings, which the
+    server's guard does not see: refused while a card reads the limit or no sensor answers.  At the limit the guard's
+    thread ends the engine, and the run - whatever its own code makes of that - ends here with the server's thermal
+    exit status (90).  (Not thermal.abort's os._exit: the setup's screen would leave the terminal unusable.)"""
+    try:
+        guard = TH.from_env(os.environ, cfg.get("env") or {})
+    except ValueError as e:
+        fail(str(e))
+    if guard is None:
+        yield
+        return
+    why = guard.refusal()
+    if why:
+        fail(f"the engine does not start: {why}")
+    ok(f"thermal: the engine run {guard.describe()}")
+    tripped = []
+
+    def trip(w):
+        tripped.append(w)                              # (first: the run's code sees the engine end after this)
+        say(f"  THERMAL ABORT: {w}: ending the engine")
+        TH.end_children()
+    guard.start(trip)
+    try:
+        yield
+    finally:
+        guard.stop()
+        if tripped:
+            say(f"\n  [X]  Maya stopped: a GPU reached its temperature limit (MAYA_THERMAL_ABORT_C) - {tripped[0]}")
+            sys.exit(TH.THERMAL_EXIT)
+
+
 def calibrate_config(cfg_path: Path) -> bool:
     """Tune the CPU lane on this PC (tools/calibrate_glm.py): the result goes into the config's env and into
     CAL_STORE for this PC, model and context (a setup again applies it)."""
@@ -5600,7 +5635,8 @@ def calibrate_config(cfg_path: Path) -> bool:
     log = cfg.get("log")
     since = os.path.getsize(log) if log and os.path.isfile(log) else 0
     try:
-        res = CAL.run(cfg, say=say)
+        with thermal_watch(cfg):
+            res = CAL.run(cfg, say=say)
     except Exception as e:                             # never stops a setup: the engine's own choices stay
         warn(f"the tuning did not finish ({e}): the engine's own settings stay")
         why = CAL.engine_error(log, since)
@@ -5655,7 +5691,8 @@ def calibrate_ds4_config(cfg_path: Path) -> bool:
     log = cfg.get("log")
     since = os.path.getsize(log) if log and os.path.isfile(log) else 0
     try:
-        res = CAL4.run(cfg, vram, say=say)
+        with thermal_watch(cfg):
+            res = CAL4.run(cfg, vram, say=say)
     except Exception as e:                             # the config stays as it was
         warn(f"the tuning did not finish ({e}): the config's settings stay")
         why = CAL.engine_error(log, since)
@@ -5938,7 +5975,7 @@ def q4x_calibration(cfg_path: Path, why: str = "") -> bool | None:
 
     def said() -> str:
         return log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
-    with open(log_path, "w", encoding="utf-8") as log:
+    with open(log_path, "w", encoding="utf-8") as log, thermal_watch(cfg):
         try:
             p = subprocess.Popen([cfg["exe"], "--serve"] + SV.engine_args(cfg), stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=log, text=True, env=env,
@@ -6131,7 +6168,8 @@ def speed_calibration(cfg_path: Path, why: str = "") -> bool:
     log = cfg.get("log")
     since = os.path.getsize(log) if log and os.path.isfile(log) else 0
     try:
-        res = CD.run(without, with_d, say=say, other_label=other)
+        with thermal_watch(cfg):
+            res = CD.run(without, with_d, say=say, other_label=other)
     except Exception as e:                             # never stops a setup or a start: the config stays as it was
         now = "DFlash2" if "--dflash" in (cfg.get("args") or [])[:-1] else other
         warn(f"the speed calibration did not finish ({e}): nothing changed - Maya keeps {now}; "
@@ -6204,7 +6242,8 @@ def speed_calibration_hy4(cfg_path: Path, cfg: dict, why: str = "") -> bool:
     since = os.path.getsize(log) if log and os.path.isfile(log) else 0
     now = (cfg.get("installer") or {}).get("drafter") or ("dfly2" if "--dfly2" in (cfg.get("args") or []) else "mtp")
     try:
-        res = CD.run(mtp, dfly, say=say, other_label="the MTP block", draft_label="DFly2", size=HY4_DRAFT_PROBE)
+        with thermal_watch(cfg):
+            res = CD.run(mtp, dfly, say=say, other_label="the MTP block", draft_label="DFly2", size=HY4_DRAFT_PROBE)
     except Exception as e:                             # never stops a setup or a start: the config stays as it was
         warn(f"the speed calibration did not finish ({e}): nothing changed - Maya keeps "
              f"{'DFly2' if now == 'dfly2' else 'the MTP block'}; {ME} --speed-calibration tries again")
@@ -6263,7 +6302,8 @@ def speed_calibration_g53(cfg_path: Path, cfg: dict, why: str = "") -> bool:
     log = cfg.get("log")
     since = os.path.getsize(log) if log and os.path.isfile(log) else 0
     try:
-        res = CD.run(off, on, say=say, other_label="no drafting", draft_label="drafting", size=G53_DRAFT_PROBE)
+        with thermal_watch(cfg):
+            res = CD.run(off, on, say=say, other_label="no drafting", draft_label="drafting", size=G53_DRAFT_PROBE)
     except Exception as e:                             # never stops a setup or a start: the config stays as it was
         warn(f"the speed calibration did not finish ({e}): nothing changed - Maya keeps drafting "
              f"{'on' if fallback else 'off'}; {ME} --speed-calibration tries again")
@@ -6345,7 +6385,7 @@ def speed_calibration_glm_length(cfg_path: Path, cfg: dict, why: str = "") -> bo
         def start_engine(c):
             return StrataEngine(c["exe"], engine_args(c), cwd=c.get("cwd"), log=c.get("log"), env=child_env(c))
         warm, questions, n_doc = CD.requests(cfg, mixed=True)
-        with tempfile.TemporaryDirectory(prefix="maya-speed-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="maya-speed-") as tmp, thermal_watch(cfg):
             for i, n in enumerate(GLM_DRAFT_LENGTHS):
                 c = json.loads(json.dumps(cfg))
                 c["sampling"] = {"temperature": 0.0}
@@ -6536,15 +6576,16 @@ def link_calibration(cfg_path: Path, why: str = "") -> bool:
         say("  writes a fixed answer to each, and both speeds - reading and writing - are compared.")
     put_back = (lambda: None) if glm else ds4_learned_kept(cfg)
     try:
-        if glm:
-            res = CD.run(alone, both, say=say, start_engine=mixed_start_engine, other_label="the AMD GPU alone",
-                         draft_label="both GPUs", size=G53_DRAFT_PROBE)
-        else:
-            try:
-                res = CD.run_phases(alone, both, say=say, start_engine=mixed_start_engine, between=put_back,
-                                    close=mixed_close)
-            finally:
-                put_back()
+        with thermal_watch(cfg):
+            if glm:
+                res = CD.run(alone, both, say=say, start_engine=mixed_start_engine, other_label="the AMD GPU alone",
+                             draft_label="both GPUs", size=G53_DRAFT_PROBE)
+            else:
+                try:
+                    res = CD.run_phases(alone, both, say=say, start_engine=mixed_start_engine, between=put_back,
+                                        close=mixed_close)
+                finally:
+                    put_back()
     except Exception as e:                             # never stops a start: the config stays as it was
         warn(f"the both-GPU measurement did not finish ({e}): the model runs on the AMD GPU alone; "
              f"{ME} --speed-calibration tries again")
@@ -6614,7 +6655,8 @@ def prefill_calibration(cfg_path: Path, why: str = "") -> bool:
     log = cfg.get("log")
     since = os.path.getsize(log) if log and os.path.isfile(log) else 0
     try:
-        res = CPF.run(cfg, say=say)
+        with thermal_watch(cfg):
+            res = CPF.run(cfg, say=say)
     except Exception as e:                             # never stops a setup or a start: the engine's defaults stay
         warn(f"the prefill calibration did not finish ({e}): the engine reads prompts with its defaults; "
              f"{ME} --calibrate tries again")
@@ -6663,7 +6705,8 @@ def speed_calibration_ds4(cfg_path: Path, cfg: dict, why: str = "") -> bool:
     log = cfg.get("log")
     since = os.path.getsize(log) if log and os.path.isfile(log) else 0
     try:
-        res = CDS.run(cfg, say=say)
+        with thermal_watch(cfg):
+            res = CDS.run(cfg, say=say)
     except Exception as e:                             # never stops a setup or a start: the config stays as it was
         warn(f"the speed calibration did not finish ({e}): nothing changed; {ME} --speed-calibration tries again")
         why_not = CAL.engine_error(log, since)
@@ -7065,6 +7108,11 @@ def serve_on_screen(cfg_path: Path, a) -> int:
     log = Path(info["log"]) if info.get("log") else None
     seen = log.stat().st_size if log is not None and log.is_file() else 0
     rc = S.UI.serve(cmd, env, info)
+    if rc == TH.THERMAL_EXIT:   # (returned, not fail()'s status 1: after_server says it and exits with it)
+        why = thermal_line(log, seen)
+        if why:
+            say(f"  THERMAL ABORT: {why}")
+        return rc
     if rc not in (0, UPDATE_EXIT, RESTART_EXIT):
         last = last_line(log, seen)
         fail(f"Maya stopped: its server ended with exit code {rc}",
@@ -7084,10 +7132,26 @@ def last_line(path: Path | None, since: int) -> str:
     return lines[-1][:200] if lines else ""
 
 
+def thermal_line(path: Path | None, since: int) -> str:
+    """What the server's thermal abort said (its "THERMAL ABORT: <why>: ending the engine" line in `path` after byte
+    `since`), or ""."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(since)
+            text = f.read().decode(errors="replace")
+    except (OSError, TypeError):
+        return ""
+    hits = re.findall(r"THERMAL ABORT: (.+?): ending the engine", text)
+    return hits[-1][:200] if hits else ""
+
+
 def after_server(rc: int, a) -> int:
     """The server ended: its exit code - or About > Updates moved this folder to a new release, and the new version
     starts: its maya.py compiles what changed in the engine and loads the same model (the most recently used, so no
     question)."""
+    if rc == TH.THERMAL_EXIT:
+        say(f"\n  Maya stopped: a GPU reached its temperature limit (MAYA_THERMAL_ABORT_C; exit status {rc}) - let the "
+            "cards cool, and give them more airflow, before starting it again")
     if rc not in (UPDATE_EXIT, RESTART_EXIT):
         return rc
     again = [sys.executable, str(HERE / "maya.py"), "--yes"]
@@ -7477,7 +7541,9 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
         locks = MB.take_locks(backend, gpus, note, held_ok=lock_ok)
     except RuntimeError as e:                    # (another run that found it quiet in the same second took one first)
         fail(f"this machine is not quiet enough for a speed number: {e}", "run --bench again")
+    watch = contextlib.ExitStack()               # MAYA_THERMAL_ABORT_C over every engine session below (thermal_watch)
     try:
+        watch.enter_context(thermal_watch(cfg))
         tok = ST.Tokenizer.from_dir(tp)
         ctx = int(args[args.index("--max-context") + 1]) if "--max-context" in args[:-1] else 32768
         fmt = bench_chat(config_family(cfg), tp)   # (each family's own chat format, thinking off - #416, #549)
@@ -7545,6 +7611,7 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
         fail(str(e), "fix that, then run --bench again")
     finally:
         MB.release_locks(locks, note)
+        watch.close()                            # (a thermal stop ends the run here with status 90)
     out = ROOT / "maya-bench.txt"
     stats = speed_lines((ROOT / "maya-bench.log").read_text(encoding="utf-8", errors="replace").splitlines()) \
         if (ROOT / "maya-bench.log").exists() else []
@@ -11654,7 +11721,7 @@ def qwen_draft_calibration(cfg_path: Path) -> bool | None:
     say()
     say("  Measuring the MTP drafter on this PC: one answer written with and without it (the model loads twice,")
     say("  a few minutes) ...")
-    with open(ROOT / "maya-mtp-calibration.log", "w", encoding="utf-8") as log:
+    with open(ROOT / "maya-mtp-calibration.log", "w", encoding="utf-8") as log, thermal_watch(cfg):
         off = qwen_decode_rate(dict(cfg, args=args), ids, ["--mtp-max-t", "1"], log)
         on = qwen_decode_rate(dict(cfg, args=args), ids, [], log)
     if off is None or on is None:
