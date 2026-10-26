@@ -18,10 +18,10 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 | GEN keys | 24 | 30 | 18 | 14 | 16 | 18 | 42 |
 
 - The flag counts are the plan's: every engine's and the 264 distinct ones.
-- docs/SETTINGS.md: 721 rows of its setting tables name a setting (ds4 206, hy4 116, ik2 79, maya 229, mm3 44, shared 47); 1 more names none and is not an item (`Models page: Refusal ablation`). 614 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (614).
+- docs/SETTINGS.md: 723 rows of its setting tables name a setting (ds4 206, hy4 116, ik2 79, maya 229, mm3 44, shared 49); 1 more names none and is not an item (`Models page: Refusal ablation`). 616 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (616).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 139, serve/server.py 18, serve/models.py 52.
 
-Rows: 115 (done 31, partial 23, planned 36, open 2, n/a 23).
+Rows: 116 (done 32, partial 23, planned 36, open 2, n/a 23).
 
 ## 2. The rows
 
@@ -131,6 +131,7 @@ Rows: 115 (done 31, partial 23, planned 36, open 2, n/a 23).
 | `starts` | GEN starts=: the answer opens with one of these sequences (the server's required tool call); INFO starts | ik2 | done | `gen:starts`, `key:starts` | `tests/qwen4moe/test_serve.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `stop-ids` | More stop tokens than the end set: GLM's role tokens (MAYA_GLM_ROLE_STOP); for Qwen4 the FIM pad, repo and file-separator ids | maya | done | `gen:stop_ids`, `key:eos` | `tests/qwen4moe/test_serve.cpp`, `serve/test_qwen4moe_think_budget.py` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `tensor-parallel` | Tensor parallel (--tp N) with a main GPU (--main-gpu) | ds4, mm3, hy4, ik2 | planned: GPU backend (G12), 3A (Multi-GPU: tensor parallel --tp N with --main-gpu) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
+| `thermal-abort` | Serving stops when a GPU temperature sensor reaches a limit: the engine is ended and the server exits with status 90; --bench and the tunings stop the same way (MAYA_THERMAL_ABORT_C, MAYA_THERMAL_GPUS, MAYA_THERMAL_EVERY_S) | - | done | `code:serve/server.py:MAYA_THERMAL_ABORT_C`, `code:maya.py:MAYA_THERMAL_ABORT_C`, `file:serve/thermal.py` | `serve/test_thermal.py` | n/a (NVIDIA cards are not read) | server side: every amdgpu card's edge, junction and memory sensors (hwmon) | n/a (Intel cards are not read) | Linux (amdgpu hwmon); Windows: not read | CI (ubuntu-latest, sysfs fixtures) |
 | `thinking-budget` | The thinking budget: think_budget closes the thinking with think_end | maya, ds4, mm3, hy4, ik2, ling | done | `gen:think_budget`, `gen:think_end` | `tests/qwen4moe/test_serve.cpp`, `serve/test_qwen4moe_contract.py` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9) |
 | `thinking-config` | The config's thinking budget and the server's answer reserve ("thinking_budget", MAYA_GLM_THINK_RESERVE, MAYA_GLM_ANSWER_RESERVE) | maya | done | `code:tools/maya_quants.py:default_thinking_budget`, `file:serve/test_glm_answer_reserve.py` | `serve/test_glm_answer_reserve.py`, `serve/test_qwen4moe_api.py` | n/a (server side) | n/a (server side) | n/a (server side) | Linux: in CI (python job); Windows: not run for Qwen4 yet | Sun (CPU, x86-64) and CI (ubuntu-latest) |
 | `thinking-levels` | Thinking levels per request ("reasoning_effort": none / low / high / max for Qwen4) | - | done | `file:serve/qwen4moe_chat.py`, `code:serve/web/state.js:qwen4` | `serve/test_qwen4moe_frontend.py`, `serve/test_qwen4moe_think_budget.py` | n/a (server side) | n/a (server side) | n/a (server side) | Linux: in CI (python job); Windows: not run for Qwen4 yet | Sun (CPU, x86-64) and CI (ubuntu-latest) |
@@ -861,6 +862,12 @@ Tensor parallel (--tp N) with a main GPU (--main-gpu)
 
 - Flags: `--main-gpu` (hy4), `--tp` (ds4, mm3, hy4), `--tp-chunk` (mm3), `--tp-ffn-rows` (mm3)
 - docs/SETTINGS.md: 6 rows: `--main-gpu`, `--tp`, `--tp`, `--tp-chunk`, `--tp-ffn-rows`, `IK2_TP`
+
+### thermal-abort
+
+Serving stops when a GPU temperature sensor reaches a limit: the engine is ended and the server exits with status 90; --bench and the tunings stop the same way (MAYA_THERMAL_ABORT_C, MAYA_THERMAL_GPUS, MAYA_THERMAL_EVERY_S) - server side and engine-blind: maya.py's thermal_watch covers every engine start of --bench and the tunings, maya-qwen4moe's among them
+
+- docs/SETTINGS.md: 2 rows: `MAYA_THERMAL_ABORT_C`, `MAYA_THERMAL_GPUS, MAYA_THERMAL_EVERY_S`
 
 ### thinking-budget
 
@@ -1632,6 +1639,8 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_PAR_MAX` | shared | parallel |
 | `MAYA_MODEL_MANAGEMENT` | shared | server-own |
 | `MAYA_WEB_UI` | shared | server-own |
+| `MAYA_THERMAL_ABORT_C` | shared | thermal-abort |
+| `MAYA_THERMAL_GPUS, MAYA_THERMAL_EVERY_S` | shared | thermal-abort |
 | `MAYA_VIDEO_MAX_FRAMES` | shared | vision |
 | `--expert-profile` | shared | expert-profile |
 | `--expert-profile-save` | shared | expert-profile |
@@ -2655,7 +2664,7 @@ Rows section 3A lacks - the status names no 3A item (built in Step 5, planned el
 
 Flags section 3A writes that no engine's parser has and no row provides or covers:
 
-- `--bench`: a flag of `maya.py`; no row's text names it
+- `--bench`: a flag of `maya.py`; named in the text of `thermal-abort`
 - `--calibrate`: a flag of `maya.py`; named in the text of `calibration`
 - `--speed-calibration`: a flag of `maya.py`; named in the text of `calibration`
 

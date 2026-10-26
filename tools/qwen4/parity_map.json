@@ -1291,6 +1291,28 @@
    "tested_on": "-"
   },
   {
+   "id": "thermal-abort",
+   "feature": "Serving stops when a GPU temperature sensor reaches a limit: the engine is ended and the server exits with status 90; --bench and the tunings stop the same way (MAYA_THERMAL_ABORT_C, MAYA_THERMAL_GPUS, MAYA_THERMAL_EVERY_S)",
+   "covers": [
+    "setting:MAYA_THERMAL_*"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "code:serve/server.py:MAYA_THERMAL_ABORT_C",
+    "code:maya.py:MAYA_THERMAL_ABORT_C",
+    "file:serve/thermal.py"
+   ],
+   "test": [
+    "serve/test_thermal.py"
+   ],
+   "cuda": "n/a (NVIDIA cards are not read)",
+   "hip": "server side: every amdgpu card's edge, junction and memory sensors (hwmon)",
+   "sycl": "n/a (Intel cards are not read)",
+   "os": "Linux (amdgpu hwmon); Windows: not read",
+   "tested_on": "CI (ubuntu-latest, sysfs fixtures)",
+   "note": "server side and engine-blind: maya.py's thermal_watch covers every engine start of --bench and the tunings, maya-qwen4moe's among them"
+  },
+  {
    "id": "cuda-graphs",
    "feature": "CUDA graphs for decode (ling --no-graph; STAT graphs, launches)",
    "covers": [
