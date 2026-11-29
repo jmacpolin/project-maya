@@ -1313,6 +1313,41 @@
    "note": "server side and engine-blind: maya.py's thermal_watch covers every engine start of --bench and the tunings, maya-qwen4moe's among them"
   },
   {
+   "id": "amd-pinned-lock",
+   "feature": "AMD on Linux: the engines' pinned host memory locked with mlock as its pages are used, so that the kernel's reclaim and compaction do not move it and KFD does not evict the engine's GPU queues (MAYA_HIP_MLOCK_PINNED; include/maya/hip_compat/pinned_lock.hpp)",
+   "covers": [
+    "setting:MAYA_HIP_MLOCK_PINNED"
+   ],
+   "status": "open: maya-qwen4moe's HIP backend maps the CUDA names itself (src/qwen4moe/gpu/q4_gpu.h), not through include/maya/hip_compat, so its mapped host memory (cudaHostAlloc with cudaHostAllocMapped) is not locked",
+   "cuda": "n/a (AMD's KFD only)",
+   "hip": "the other engines: include/maya/hip_compat's cudaHostAlloc and cudaHostRegister; maya-qwen4moe: not locked",
+   "sycl": "n/a (AMD's KFD only)",
+   "os": "Linux only (KFD); Windows: n/a",
+   "tested_on": "-",
+   "note": "from jmacpolin/vllm-rdna: on Radeon PRO V620s a moved page of registered host memory stopped every GPU queue of the process for 4-29 s under memory pressure, 0 once locked"
+  },
+  {
+   "id": "kfd-watch",
+   "feature": "The server: the time KFD kept the engine's GPU queues evicted, one log line per jump of 100 ms or more; --bench keeps a run with a second or more of it out of maya-bench-results.txt (MAYA_KFD_WATCH)",
+   "covers": [
+    "setting:MAYA_KFD_WATCH"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "code:serve/server.py:MAYA_KFD_WATCH",
+    "file:serve/kfd.py"
+   ],
+   "test": [
+    "serve/test_kfd.py"
+   ],
+   "cuda": "n/a (AMD's KFD only)",
+   "hip": "server side: /sys/class/kfd/kfd/proc/<pid>/stats_*/evicted_ms of the engine, or of every GPU process in a container",
+   "sycl": "n/a (AMD's KFD only)",
+   "os": "Linux only (KFD); Windows: n/a",
+   "tested_on": "CI (ubuntu-latest, sysfs fixtures)",
+   "note": "server side and engine-blind: it reads the engine's process, whichever engine it is"
+  },
+  {
    "id": "cuda-graphs",
    "feature": "CUDA graphs for decode (ling --no-graph; STAT graphs, launches)",
    "covers": [

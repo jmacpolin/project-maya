@@ -222,6 +222,16 @@ prompt all-reduce GPU to GPU (`MAYA_DS4_HIP_PEER_AR=auto`) - the same answers.
   rows first, so no expert byte crosses the socket link; the answers are the same bit for bit. The lane gets 12
   threads there (the same rule, both sockets' cores). Not measured on these cards.
 
+**Pinned host memory and KFD evictions.** The RAM tier and the engines' staging buffers are registered (pinned) host
+memory. On a discrete AMD card the driver does not pin those pages: when the kernel's reclaim or compaction moves one,
+KFD stops every GPU queue of the engine until the buffer is valid again, for seconds. On V620s that was 4-29 s per
+event under memory pressure, and 0 once the memory was `mlock`ed ([jmacpolin/vllm-rdna](https://github.com/jmacpolin/vllm-rdna),
+`docs/rdna2/pinned-host-evictions-2026-11-05.md`). On RDNA 1 / RDNA 2 Maya locks it as it is used
+(`MAYA_HIP_MLOCK_PINNED=auto`); give it the memlock limit (`ulimit -l unlimited`, or `--ulimit memlock=-1:-1` for a
+container, within the user's hard limit) and set `vm.compact_unevictable_allowed=0` (`sysctl`), or compaction can still
+move locked pages. The server logs every eviction it sees (`MAYA_KFD_WATCH`), and `--bench` leaves out a run that one
+stalled.
+
 **Passive cooling.** Server cards in a workstation reach their junction limit long before anything slows them down:
 `--env MAYA_THERMAL_ABORT_C=90` stops serving at 90 °C on any card's edge, junction or memory sensor, with exit
 status 90 ([Settings](SETTINGS.md)).

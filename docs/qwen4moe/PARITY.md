@@ -18,10 +18,10 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 | GEN keys | 24 | 30 | 18 | 14 | 16 | 18 | 42 |
 
 - The flag counts are the plan's: every engine's and the 264 distinct ones.
-- docs/SETTINGS.md: 723 rows of its setting tables name a setting (ds4 206, hy4 116, ik2 79, maya 229, mm3 44, shared 49); 1 more names none and is not an item (`Models page: Refusal ablation`). 616 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (616).
+- docs/SETTINGS.md: 725 rows of its setting tables name a setting (ds4 206, hy4 116, ik2 79, maya 229, mm3 44, shared 51); 1 more names none and is not an item (`Models page: Refusal ablation`). 618 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (618).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 139, serve/server.py 18, serve/models.py 52.
 
-Rows: 116 (done 32, partial 23, planned 36, open 2, n/a 23).
+Rows: 118 (done 33, partial 23, planned 36, open 3, n/a 23).
 
 ## 2. The rows
 
@@ -29,6 +29,7 @@ Rows: 116 (done 32, partial 23, planned 36, open 2, n/a 23).
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `ablation` | Refusal ablation: a direction projected out (--ablate, --ablate-default, --ablate-layer, --ablate-scale), per request (GEN ablate), INFO ablate / ablate_default; the server's ABLATE_FAMILIES | maya, ds4, mm3, ik2 | planned: 3A (Refusal ablation: flags, INFO, GEN ablate; qwen4moe joins ABLATE_FAMILIES) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `amd-hip-setup` | The AMD setup with a ROCm older than 7 | - | planned: GPU backend (G12), 3A (AMD HIP: Linux and Windows) and 3B (maya.py: backends, the setup) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
+| `amd-pinned-lock` | AMD on Linux: the engines' pinned host memory locked with mlock as its pages are used, so that the kernel's reclaim and compaction do not move it and KFD does not evict the engine's GPU queues (MAYA_HIP_MLOCK_PINNED; include/maya/hip_compat/pinned_lock.hpp) | - | open: maya-qwen4moe's HIP backend maps the CUDA names itself (src/qwen4moe/gpu/q4_gpu.h), not through include/maya/hip_compat, so its mapped host memory (cudaHostAlloc with cudaHostAllocMapped) is not locked | - | - | n/a (AMD's KFD only) | the other engines: include/maya/hip_compat's cudaHostAlloc and cudaHostRegister; maya-qwen4moe: not locked | n/a (AMD's KFD only) | Linux only (KFD); Windows: n/a | - |
 | `arena-mib` | INFO arena_mib: the RAM pinned for the GPU, for the server's low-RAM warning | maya | planned: GPU backend (G12), 3A (INFO arena_mib) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `bench-lane` | Benchmarks of the CPU lane and the experts (--bench-lane, hy4 --bench-experts, --bench-tokens) | hy4, ling | planned: 3A (Checks and measurements: --bench-lane); the CPU lane's bench exists as its own program (tests/qwen4moe/bench_cpu_lane.cpp, built by cmake/qwen4moe.cmake, run by hand), not as the engines' switch | `file:tests/qwen4moe/bench_cpu_lane.cpp` | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `calibration` | Calibration: the PCIe/CPU split, CPU threads, the draft floor, drafting on/off and the prompt chunk measured per PC and kept in the cal-file; maya.py --calibrate and --speed-calibration per family | maya, ds4, mm3, hy4, ik2, ling | planned: 3A (Calibration: tools/calibrate_qwen4moe.py, without a restart) and 3B (maya.py: calibration reset, --calibrate and --speed-calibration); --cal-file holds today only the --drafting auto record (each choice measured on --draft-ids requests, PROTOCOL.md 8); nothing else is measured | `--cal-file` | - | planned | planned | planned | planned | planned |
@@ -72,6 +73,7 @@ Rows: 116 (done 32, partial 23, planned 36, open 2, n/a 23).
 | `ik2-thinking` | Inkling 2's thinking segments (GEN think_after, think_hard, think_open; INFO think) | ik2 | n/a: another model's thinking tokens (Inkling 2) | - | - | - | - | - | - | - |
 | `intel-sycl` | Intel Arc (SYCL): the Level Zero runtime, allocations under the 4 GiB limit, the Intel gates and builds in maya.py | maya, hy4, ik2 | planned: GPU backend (G12), 3A (Intel SYCL), 4.7 (the SYCL builds) and 3B (maya.py, Intel) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `kept-conversations` | Kept conversations: an agent's parent and workers on one model, PAUSE keep, kept on disk at QUIT (size-capped, model-keyed), new conversations behind the same system prompt (prefix keep) | maya, ds4, hy4, ik2, ling | partial: PAUSE keep, conversations set aside in RAM (a count and byte cap, the least recently used given up first) and on disk (a model-keyed file, written at QUIT and read at the next start, a damaged one skipped), and a worker forked from the parent's shared system prompt are built and tested (tests/qwen4moe/test_convo.cpp test_kept / test_pause_keep / test_file); the other engines' knob names (--restore-dir, --restore-dir-max-mb, INFO slot_ram / slot_disk / slot_ram_cap) are not taken - MAYA_Q4_SLOT_KEEP / _CAP / _MIN / _MIB / _FILE / _FILE_MIB are (q4_main.cpp) | `env:MAYA_Q4_SLOT_KEEP`, `env:MAYA_Q4_SLOT_FILE`, `--prompt-cache` | `tests/qwen4moe/test_convo.cpp`, `tests/qwen4moe/test_serve.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
+| `kfd-watch` | The server: the time KFD kept the engine's GPU queues evicted, one log line per jump of 100 ms or more; --bench keeps a run with a second or more of it out of maya-bench-results.txt (MAYA_KFD_WATCH) | - | done | `code:serve/server.py:MAYA_KFD_WATCH`, `file:serve/kfd.py` | `serve/test_kfd.py` | n/a (AMD's KFD only) | server side: /sys/class/kfd/kfd/proc/<pid>/stats_*/evicted_ms of the engine, or of every GPU process in a container | n/a (AMD's KFD only) | Linux only (KFD); Windows: n/a | CI (ubuntu-latest, sysfs fixtures) |
 | `kv-format` | The KV cache format: FP16 / Q8 / FP8 / Q4, rotation, separate K and V formats, auto (--kv, --kv-cache, --kv-rot); INFO kv | maya, ds4, mm3, hy4, ik2, ling | partial: --kv f16\|q8 is accepted and reported (INFO kv, tests/qwen4moe/test_serve.cpp); the CPU reference keeps F32 K/V. The formats themselves (FP16, Q8, FP8, Q4 with rotation, k8v4) and --kv auto need the GPU kernels: GPU backend (G12), 3A (KV and context), 4.1-4.5 | `--kv`, `key:kv` | `tests/qwen4moe/test_serve.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `kv-spill` | The K/V spilled to disk (--kv-spill, --kv-spill-dir) | hy4 | planned: GPU backend (G12), 3A (KV spill to disk) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `kv-streaming` | KV streaming for long contexts: a window of the K/V in VRAM, the rest in pinned RAM (--kv-streaming, --kv-resident); INFO kv_resident, kv_streaming, kv_host_gb | maya, ds4, mm3, hy4, ik2 | planned: GPU backend (G12), 3A (KV streaming for long context); --kv-streaming and --kv-resident are accepted and ignored on the CPU path (q4_main.cpp) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
@@ -161,6 +163,12 @@ Refusal ablation: a direction projected out (--ablate, --ablate-default, --ablat
 The AMD setup with a ROCm older than 7
 
 - docs/SETTINGS.md: 1 row: `MAYA_HIP_ALLOW_ROCM6`
+
+### amd-pinned-lock
+
+AMD on Linux: the engines' pinned host memory locked with mlock as its pages are used, so that the kernel's reclaim and compaction do not move it and KFD does not evict the engine's GPU queues (MAYA_HIP_MLOCK_PINNED; include/maya/hip_compat/pinned_lock.hpp) - from jmacpolin/vllm-rdna: on Radeon PRO V620s a moved page of registered host memory stopped every GPU queue of the process for 4-29 s under memory pressure, 0 once locked
+
+- docs/SETTINGS.md: 1 row: `MAYA_HIP_MLOCK_PINNED`
 
 ### arena-mib
 
@@ -460,6 +468,12 @@ Kept conversations: an agent's parent and workers on one model, PAUSE keep, kept
 - Flags: `--restore-dir` (ling), `--restore-dir-max-mb` (ling)
 - INFO / STAT keys: `slot_disk` (ds4), `slot_ram` (ds4), `slot_ram_bytes` (ds4), `slot_ram_cap` (ds4)
 - docs/SETTINGS.md: 29 rows: `IK2_PFX`, `IK2_PFX_LOG`, `IK2_PFX_STAGE`, `IK2_SESSION_CACHE_GB, IK2_SESSION_CACHE_MIN`, `MAYA_DS4_KEEP_THINKING`, `MAYA_DS4_PREFIX_GB`, `MAYA_DS4_PREFIX_KEEP`, `MAYA_DS4_PREFIX_MIN`, `MAYA_DS4_SLOT_CAP`, `MAYA_DS4_SLOT_DAYS`, `MAYA_DS4_SLOT_DIR`, `MAYA_DS4_SLOT_GB`, `MAYA_DS4_SLOT_KEEP`, `MAYA_DS4_SLOT_MIN`, `MAYA_DS4_SLOT_RAM_GB`, `MAYA_GLM_KEEP_CANCELLED`, `MAYA_GLM_PREFIX_CUT`, `MAYA_GLM_PROMPT_CACHE_DIR`, `MAYA_GLM_SLOTS`, `MAYA_GLM_SLOT_KEEP, MAYA_GLM_SLOT_DAYS`, `MAYA_GLM_SLOT_MIN, MAYA_GLM_SLOT_GB, MAYA_GLM_SLOT_DIR`, `MAYA_HY4_SLOT_CAP`, `MAYA_HY4_SLOT_DAYS`, `MAYA_HY4_SLOT_DIR`, `MAYA_HY4_SLOT_GB`, `MAYA_HY4_SLOT_KEEP`, `MAYA_HY4_SLOT_MIN`, `MAYA_HY4_SLOT_RAM_GB`, `MAYA_HY4_SLOT_RING`
+
+### kfd-watch
+
+The server: the time KFD kept the engine's GPU queues evicted, one log line per jump of 100 ms or more; --bench keeps a run with a second or more of it out of maya-bench-results.txt (MAYA_KFD_WATCH) - server side and engine-blind: it reads the engine's process, whichever engine it is
+
+- docs/SETTINGS.md: 1 row: `MAYA_KFD_WATCH`
 
 ### kv-format
 
@@ -1641,6 +1655,8 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_WEB_UI` | shared | server-own |
 | `MAYA_THERMAL_ABORT_C` | shared | thermal-abort |
 | `MAYA_THERMAL_GPUS, MAYA_THERMAL_EVERY_S` | shared | thermal-abort |
+| `MAYA_HIP_MLOCK_PINNED` | shared | amd-pinned-lock |
+| `MAYA_KFD_WATCH` | shared | kfd-watch |
 | `MAYA_VIDEO_MAX_FRAMES` | shared | vision |
 | `--expert-profile` | shared | expert-profile |
 | `--expert-profile-save` | shared | expert-profile |
@@ -2664,7 +2680,7 @@ Rows section 3A lacks - the status names no 3A item (built in Step 5, planned el
 
 Flags section 3A writes that no engine's parser has and no row provides or covers:
 
-- `--bench`: a flag of `maya.py`; named in the text of `thermal-abort`
+- `--bench`: a flag of `maya.py`; named in the text of `kfd-watch`, `thermal-abort`
 - `--calibrate`: a flag of `maya.py`; named in the text of `calibration`
 - `--speed-calibration`: a flag of `maya.py`; named in the text of `calibration`
 
