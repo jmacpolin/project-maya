@@ -60,6 +60,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve import ds4_vision, gpu_map, hy4_vision, ling_vision, loop_guard, mm3_vision, model_api, model_pull, models, savings, thermal  # noqa: E402
+from serve import kfd  # noqa: E402  KFD queue evictions of the engine (AMD, Linux): logged as they happen
 from serve import attach, mixed_gpus  # noqa: E402
 from serve import glm_link  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
 
@@ -8372,6 +8373,10 @@ def main() -> int:
     guard = thermal_guard(cfg)
     if guard is not None:
         guard.start(thermal.abort)
+    # KFD queue evictions (AMD, Linux; MAYA_KFD_WATCH=0: off): the time the driver kept the engine's GPU queues stopped,
+    # one line each time - a stalled answer whose cause is the host (pinned memory the kernel moved), not the engine
+    if kfd.from_env({**(cfg.get("env") or {}), **os.environ}, cfg.get("backend")):
+        kfd.Watch(lambda: [p.pid for p in _SPAWNED if p.poll() is None], lambda line: print(line, flush=True)).start()
     if a.gpu is not None:
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can

@@ -9,6 +9,11 @@
 #endif
 #endif  // MAYA_HIP_WAVE64
 #include <hip/hip_runtime.h>
+#include <cstdlib>
+#include <string>
+#include <utility>
+#include <vector>
+#include "pinned_lock.hpp"   // MAYA_HIP_MLOCK_PINNED: registered host memory locked against KFD evictions
 // CUDA's annotation avoids per-thread copies of const kernel parameters. HIP
 // passes the same const values without this CUDA-only optimization annotation.
 #ifndef __grid_constant__
@@ -58,24 +63,14 @@
 #define cudaEventSynchronize hipEventSynchronize
 #define cudaEvent_t hipEvent_t
 #define cudaFree hipFree
-#define cudaFreeHost hipFreeHost
-#ifdef MAYA_HIP_WAVE64
-// Mapped host memory is how the GPU and the CPU talk inside a running graph (the doorbells, the staging buffers):
-// a kernel spins on a word the CPU writes and the CPU on a word the kernel writes. On AMD that needs
-// FINE-GRAINED (coherent) memory — coarse-grained host memory may sit in the GPU's L2 for the whole kernel and
-// the spin never sees the other side. Wave64 builds make every mapped allocation coherent; wave32 builds keep
-// the plain hipHostMalloc of old (the Strix Halo / RDNA and APU paths depend on that behaviour).
-inline hipError_t cudaHostAlloc(void** p, size_t bytes, unsigned int flags) {
-    if (flags & hipHostMallocMapped) flags |= hipHostMallocCoherent;
-    return hipHostMalloc(p, bytes, flags);
-}
-template <typename T>
-inline hipError_t cudaHostAlloc(T** p, size_t bytes, unsigned int flags) {
-    return cudaHostAlloc(reinterpret_cast<void**>(p), bytes, flags);
-}
-#else
-#define cudaHostAlloc hipHostMalloc
-#endif  // MAYA_HIP_WAVE64
+#define cudaFreeHost(p) (::maya::hip_compat::free_host(p))   // (+ munlock: pinned_lock.hpp)
+// cudaHostAlloc: hipHostMalloc, then the pinned lock (pinned_lock.hpp).  Mapped host memory is how the GPU and the CPU
+// talk inside a running graph (the doorbells, the staging buffers): a kernel spins on a word the CPU writes and the CPU
+// on a word the kernel writes. On AMD that needs FINE-GRAINED (coherent) memory — coarse-grained host memory may sit in
+// the GPU's L2 for the whole kernel and the spin never sees the other side. Wave64 builds make every mapped allocation
+// coherent; wave32 builds keep the plain hipHostMalloc of old (the Strix Halo / RDNA and APU paths depend on that
+// behaviour).
+#define cudaHostAlloc ::maya::hip_compat::host_alloc
 #define cudaFuncAttributeMaxDynamicSharedMemorySize hipFuncAttributeMaxDynamicSharedMemorySize
 #define cudaGetDevice hipGetDevice
 #define cudaGetDeviceCount hipGetDeviceCount
@@ -93,10 +88,10 @@ inline hipError_t cudaHostAlloc(T** p, size_t bytes, unsigned int flags) {
 #define cudaHostAllocMapped hipHostAllocMapped
 #define cudaHostAllocPortable hipHostAllocPortable
 #define cudaHostGetDevicePointer hipHostGetDevicePointer
-#define cudaHostRegister hipHostRegister
+#define cudaHostRegister ::maya::hip_compat::host_register   // (+ the pinned lock: pinned_lock.hpp)
 #define cudaHostRegisterMapped hipHostRegisterMapped
 #define cudaHostRegisterPortable hipHostRegisterPortable
-#define cudaHostUnregister hipHostUnregister
+#define cudaHostUnregister(p) (::maya::hip_compat::host_unregister(p))
 #define cudaLaunchHostFunc hipLaunchHostFunc
 #define cudaMalloc hipMalloc
 #define cudaMallocHost(...) (::maya::hip_compat::malloc_host(__VA_ARGS__))
@@ -134,9 +129,56 @@ inline hipError_t cudaHostAlloc(T** p, size_t bytes, unsigned int flags) {
 #define cudaSuccess hipSuccess
 
 namespace maya::hip_compat {
+// MAYA_HIP_MLOCK_PINNED (pinned_lock.hpp): decided once a process, at its first pinned allocation or registration -
+// auto: on where a discrete gfx10x GPU (RDNA 1 / RDNA 2) is visible
+inline bool pinned_lock_on() {
+    static const bool on = [] {
+        const int m = pinned::mode_of(std::getenv("MAYA_HIP_MLOCK_PINNED"));
+        if (m != 2) return m == 1;
+        int n = 0;
+        if (hipGetDeviceCount(&n) != hipSuccess) {
+            (void) hipGetLastError();   // (this lookup's own failure: never left for a later launch check to read)
+            return false;
+        }
+        std::vector<std::pair<std::string, bool>> gpus;
+        for (int i = 0; i < n; ++i) {
+            hipDeviceProp_t prop{};
+            if (hipGetDeviceProperties(&prop, i) == hipSuccess) gpus.emplace_back(prop.gcnArchName, prop.integrated != 0);
+            else (void) hipGetLastError();
+        }
+        return pinned::auto_on(gpus);
+    }();
+    return on;
+}
+
+inline hipError_t host_register(void* p, size_t bytes, unsigned int flags) {
+    const hipError_t e = hipHostRegister(p, bytes, flags);
+    if (e == hipSuccess) pinned::lock(p, bytes, pinned_lock_on());
+    return e;
+}
+inline hipError_t host_unregister(void* p) {
+    pinned::unlock(p);
+    return hipHostUnregister(p);
+}
+inline hipError_t host_alloc(void** p, size_t bytes, unsigned int flags) {
+#ifdef MAYA_HIP_WAVE64
+    if (flags & hipHostMallocMapped) flags |= hipHostMallocCoherent;
+#endif
+    const hipError_t e = hipHostMalloc(p, bytes, flags);
+    if (e == hipSuccess) pinned::lock(*p, bytes, pinned_lock_on());
+    return e;
+}
+template <typename T>
+inline hipError_t host_alloc(T** p, size_t bytes, unsigned int flags) {
+    return host_alloc(reinterpret_cast<void**>(p), bytes, flags);
+}
+inline hipError_t free_host(void* p) {
+    pinned::unlock(p);
+    return hipHostFree(p);
+}
 template <typename T>
 inline hipError_t malloc_host(T** pointer, size_t bytes) {
-    return hipHostMalloc(reinterpret_cast<void**>(pointer), bytes, hipHostMallocDefault);
+    return host_alloc(reinterpret_cast<void**>(pointer), bytes, hipHostMallocDefault);
 }
 }  // namespace maya::hip_compat
 

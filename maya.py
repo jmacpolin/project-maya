@@ -95,6 +95,7 @@ import calibrate_mm3_prefill as CPF  # noqa: E402  MiniMax's: how this PC reads 
 from serve import glm_dsa_product as G53  # noqa: E402  GLM-5.3 (744B, glm-dsa)
 from serve import glm_link as GL  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
 from serve import thermal as TH  # noqa: E402  MAYA_THERMAL_ABORT_C: the engine runs stop at a GPU temperature
+from serve import kfd as KFD  # noqa: E402  KFD queue evictions (AMD, Linux): a --bench run they stalled is marked
 from strata import maya_sync  # noqa: E402  (tools/strata/) a glm-dsa pack's expert profile and drafting
 
 WIN = S.WIN
@@ -7666,6 +7667,9 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
         locks = MB.take_locks(backend, gpus, note, held_ok=lock_ok)
     except RuntimeError as e:                    # (another run that found it quiet in the same second took one first)
         fail(f"this machine is not quiet enough for a speed number: {e}", "run --bench again")
+    # KFD queue evictions over the run (AMD, Linux): the driver stopping the engine's GPU queues - pinned host memory
+    # the kernel moved - is a stall the host caused, and a speed measured over it is not the engine's
+    kfd_before = KFD.snapshot() if KFD.from_env({**(cfg.get("env") or {}), **os.environ}, backend) else None
     watch = contextlib.ExitStack()               # MAYA_THERMAL_ABORT_C over every engine session below (thermal_watch)
     try:
         watch.enter_context(thermal_watch(cfg))
@@ -7737,6 +7741,16 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     finally:
         MB.release_locks(locks, note)
         watch.close()                            # (a thermal stop ends the run here with status 90)
+    evicted = KFD.since(kfd_before) if kfd_before is not None else 0
+    if evicted:
+        lines.insert(len(lines) - 1, f"KFD evictions during the run: {evicted / 1000:.1f} s with the GPU queues stopped "
+                                     "(pinned host memory the kernel moved)" +
+                     (" - not a clean speed number: the result line is left out" if evicted >= 1000 else ""))
+        if evicted >= 1000 and records:
+            warn(f"the driver (KFD) stopped the engine's GPU queues for {evicted / 1000:.1f} s during the run: the "
+                 f"numbers include that stall, so they are not written to {MB.RESULTS_FILE} - run --bench again "
+                 "(docs/AMD_MAYA.md: MAYA_HIP_MLOCK_PINNED, vm.compact_unevictable_allowed=0, an unlimited memlock)")
+            records = []
     out = config_dir() / "maya-bench.txt"
     stats = speed_lines((config_dir() / "maya-bench.log").read_text(encoding="utf-8", errors="replace").splitlines()) \
         if (config_dir() / "maya-bench.log").exists() else []
@@ -7751,8 +7765,8 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     if smoke:
         ok(f"written: {out} - the model loads and answers (a smoke run: no speed number, no result line)")
         return 0
-    ok(f"written: {out} (the result line also in {MB.RESULTS_FILE}) - attach it (with {ME} --report) to a speed "
-       "report")
+    ok(f"written: {out}" + (f" (the result line also in {MB.RESULTS_FILE})" if records else "") +
+       f" - attach it (with {ME} --report) to a speed report")
     return 0
 
 
