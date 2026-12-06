@@ -1516,8 +1516,9 @@ largest where the CPU lane runs many experts, and nothing where VRAM already hol
 `--ablate FILE` removes one direction r from every residual write: each layer's attention output and MoE output
 become y - s r (r . y) right before `hc_post`. The use it is written for is abliteration (r a refusal direction), and
 the pack is not changed. The direction comes from a `llama-cvector-generator` file (`direction.N`, pick N with
-`--ablate-layer`) or from a rank-1 abliteration LoRA GGUF (`lora_a` = s r^T W, `lora_b` = -r, the
-`abliterate.direction_layer` and `abliterate.scale` keys), whose direction, layer and scale it reads. An adapter is
+`--ablate-layer`), from a rank-1 abliteration LoRA GGUF (`lora_a` = s r^T W, `lora_b` = -r, the
+`abliterate.direction_layer` and `abliterate.scale` keys), whose direction, layer and scale it reads, or from a GLP
+vector: one direction per layer, each projected at its own layer's fold - see **GLP vectors** below. An adapter is
 applied only as a projection: it must carry the same direction on all three writers of every block (`attn_output_b`,
 `ffn_down_shexp`, `ffn_down_exps`); one for some blocks only, without the routed experts, or for another depth is
 refused. Its A halves are not used; on the weights it was computed against the result is the
@@ -1533,9 +1534,9 @@ themselves more in the thinking; a direction refitted on thinking-on prompts did
 
 | Setting | Default | |
 | --- | --- | --- |
-| `--ablate FILE` (the config's engine `args`) | off | a control vector or a whole-model abliteration adapter (GGUF) |
-| `--ablate-layer N` | the adapter's, or a one-direction file's | which `direction.N` of a control vector (1-4096) |
-| `--ablate-scale F` | the adapter's `abliterate.scale` (x `adapter.lora.alpha`), else 1 | s, 1e-6 to 1e6; 1 removes the component along r, above 1 over-projects |
+| `--ablate FILE` (the config's engine `args`) | off | a control vector, a whole-model abliteration adapter or a GLP vector (GGUF) |
+| `--ablate-layer N` | the adapter's, or a one-direction file's | which `direction.N` of a control vector (1-4096); with a GLP vector it is refused, the file names its layers |
+| `--ablate-scale F` | the adapter's `abliterate.scale` (x `adapter.lora.alpha`), a GLP vector's `glp.alpha_default`, else 1 | s, 1e-6 to 1e6; 1 removes the component along r, above 1 over-projects |
 
 ## Refusal ablation per request (`ablate`)
 
@@ -1592,6 +1593,26 @@ model's own Maya repo, or from the repo's top when that folder has none (`GLM-5.
 `<models folder>/refusal-directions/`), and writes both; when the repo has none yet, there is no connection or the file
 is not a direction for that model, the setup goes on without it and the switch stays off. A file named by hand (outside
 that folder) is kept as it is.
+
+**GLP vectors** (`docs/spec/GLP.md`: the interchange format for steering directions, `glp.spec_version 3`) are a
+third kind of direction file: one F32 direction per layer (`direction.11`, `direction.12`, ...) and, in their `glp.*`
+keys, what to do with them - `glp.mode` (project), `glp.hook_point` (where), `glp.alpha_default` (the strength). Maya
+reads them for DeepSeek-V4.1-Flash only: with such a file `--ablate FILE` projects layer N's direction at the fold of
+that layer's writes and on the attention output writer under it (the fold is where the post-fold stream exists on a
+hyper-connection model, and the writer alone under-doses the vector), so a vector published for the model works with
+no layers or scales to name. `--ablate-scale F` overrides `glp.alpha_default`; `--ablate-layer` does not apply, since
+the file names its layers, and is refused with such a file. The alpha a vector ships with is a refusal dose: for
+GLP-27 the dose for traffic that calls tools is 2.0, not 3.5 - measured on another engine, where at 3.5 auto
+`tool_choice` scored 2/6 against 6/6 stock (prose where a call was asked) and 6/6 at 2.0 with the refusal effect kept.
+A reader must not guess what a file does not say, so what Maya cannot apply exactly is refused at load, with the
+reason in the log rather than applied somewhere near it: another `glp.spec_version` or `glp.hook_point`, `glp.mode
+add`, a rank above 1, per-layer or per-direction scales, `glp.alpha_default` missing, `direction.0`, a direction above
+the model's last layer, a direction of another width.
+These vectors are published per model on Hugging Face and gated: `hf download
+msuiche/DeepSeek-V4.1-Flash-1017-abliterated-cyber-GLP-27-L11-37-a3.5` (an HF token), then name the file in the config
+as above - the setup's own download only looks for `<Model>-refusal-direction.gguf` in the model's Maya repo. The
+per-request `ablate` switch works with them as with any direction file. An engine that reads one direction (GLM,
+MiniMax, Inkling) refuses such a file rather than project one of its layers out of every layer.
 
 **Fitting a direction** (`tools/ablate_fit.py`): `prompts` writes the prompt sets (harmful and harmless, each split
 into fitting and held-out prompts, and everyday prompts for coherence); `probe` writes a random direction of the

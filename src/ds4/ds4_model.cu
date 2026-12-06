@@ -668,7 +668,8 @@ struct Dev {
     x3::Mat d_proj;
     float* d_proj_norm = nullptr;
     cudaEvent_t ev_seed = nullptr;
-    float* abl_r = nullptr;   // abliteration: the direction (unit, [dim]) every write of this device loses (or null)
+    float* abl_r = nullptr;   // abliteration: the unit direction rows this device projects out ([rows][dim], row N is
+                              // direction.N; abl_dir on the host), or null
     // threads / tensor parallelism: its group and its index in it, the group's all-reduces it took part in, xfer_put's
     // block counter, the hand-off to the next group (host-mapped: h | pre | topk | cand, then its flag), the window
     // MoE's grouping scratch
@@ -1113,9 +1114,12 @@ struct Model::Impl {
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
     std::atomic<bool> peer_ar_failed{false}; // sticky across reset: reload after a transport failure
 #endif
-    // abliteration (ds4_ablate.hpp): the direction on the host, its scale, the start-up line describing it
+    // abliteration (ds4_ablate.hpp): the rows on the host and how many there are, their strength, whether they are a
+    // GLP vector's rows at the fold, whether they are one fitted direction a run may read out, the start-up line
     std::vector<float> abl_dir;
+    int abl_rows = 1;
     float abl_scale = 0.0f;
+    bool abl_fold = false, abl_fit = true;
     std::string abl_what;
     // ... per conversation whether its passes project it out (set_ablate; [0] alone without --parallel), and the
     // conversation seq_point pointed the layers at last (a pass of one conversation goes by its setting)
@@ -2558,25 +2562,61 @@ struct Model::Impl {
     }
     static Layer& member(Layer& l, int m) { return m == 0 ? l : l.mates[(size_t) m - 1]; }
     // abliteration: the T rows of y (a write about to enter hc_post, all-reduced already) lose their component along
-    // the direction - what the rank-1 LoRA does to attn_output_b / ffn_down_shexp / ffn_down_exps.  Only the rows whose
-    // conversation asks (set_ablate): a pass of one conversation by its setting, a multi pass's rows (wp.nrow) each by
-    // their own - a run of rows of one setting at a time; the kernel is a block a row, so a row comes out the same
-    // whatever else the launch holds, and a row left out is not touched
-    void ablate(const Dev& d, float* y, int T, const WinPlan& wp, cudaStream_t s) const {
+    // the direction of their layer - what the rank-1 LoRA does to attn_output_b / ffn_down_shexp / ffn_down_exps.  Only
+    // the rows whose conversation asks (set_ablate): a pass of one conversation by its setting, a multi pass's rows
+    // (wp.nrow) each by their own - a run of rows of one setting at a time; the kernel is a block a row, so a row comes
+    // out the same whatever else the launch holds, and a row left out is not touched
+    //
+    // A fitted direction (--ablate of a control vector or of an adapter) is one row that every write of every layer
+    // projects, and the fitting read-out (MAYA_ABLATE_CAPTURE, tools/ablate_fit.py) reads those writes out.  A GLP
+    // vector (ds4_ablate.hpp) is a row for each layer it names and is applied at two points instead: the fold that
+    // consumes layer il's MoE write loses the component of the mean of its hc copies (ablate_fold below), and layer
+    // il's attention write loses it on its way into the fold above it - the writer that site is calibrated with.  The
+    // MoE write is not projected then: its component reaches the fold, where it is removed.
+    void ablate_write(const Dev& d, float* y, int il, bool attn, int T, const WinPlan& wp, cudaStream_t s) const {
         if (d.abl_r == nullptr || abl_on.empty()) return;
+        const int row = abl_wr_row(il, attn);
+        if (row < 0) return;
+        const float* r = d.abl_r + (size_t) row * g.dim;
         if (wp.nrow <= 0 || wp.nrow != T) {
             if (!abl_on[(size_t) abl_seq()]) return;
-            if (maya::ablcap::on()) return maya::ablcap::put(y, T, g.dim, s);   // (a fitting run: read out)
-            project_out(y, d.abl_r, abl_scale, g.dim, T, s);
+            if (abl_fit && maya::ablcap::on()) return maya::ablcap::put(y, T, g.dim, s);   // (a fitting run: read out)
+            project_out(y, r, abl_scale, g.dim, T, s);
             return;
         }
         for (int t = 0; t < T;) {
             const bool on = abl_row(wp.rseq[t]);
             int u = t + 1;
             while (u < T && abl_row(wp.rseq[u]) == on) ++u;
-            if (on) project_out(y + (size_t) t * g.dim, d.abl_r, abl_scale, g.dim, u - t, s);
+            if (on) project_out(y + (size_t) t * g.dim, r, abl_scale, g.dim, u - t, s);
             t = u;
         }
+    }
+    // the fold that has just consumed layer il's MoE write: its T rows lose the component of the mean of their hc
+    // copies (glp.hook_point hc_fold_pre_engram: the fold, before anything is injected into the stream)
+    void ablate_fold(const Dev& d, float* h, int il, int T, const WinPlan& wp, cudaStream_t s) const {
+        if (!abl_fold || d.abl_r == nullptr || abl_on.empty() || il < 0 || il >= g.nl) return;
+        const float* r = d.abl_r + (size_t) il * g.dim;
+        const size_t hd = (size_t) g.hc * (size_t) g.dim;
+        if (wp.nrow <= 0 || wp.nrow != T) {
+            if (!abl_on[(size_t) abl_seq()]) return;
+            project_out_hc(h, r, abl_scale, g.dim, g.hc, T, s);
+            return;
+        }
+        for (int t = 0; t < T;) {
+            const bool on = abl_row(wp.rseq[t]);
+            int u = t + 1;
+            while (u < T && abl_row(wp.rseq[u]) == on) ++u;
+            if (on) project_out_hc(h + (size_t) t * hd, r, abl_scale, g.dim, g.hc, u - t, s);
+            t = u;
+        }
+    }
+    // which row a write of layer il projects, or -1 for none: a fitted direction has one row, and every write of every
+    // layer projects it.  A GLP vector arms the attention writer with the row of the fold that write goes into (il + 1,
+    // the writer the fold site is defined with) and leaves the MoE write to the fold it enters
+    int abl_wr_row(int il, bool attn) const {
+        if (!abl_fold) return 0;
+        return attn && il >= 0 && il + 1 < abl_rows ? il + 1 : -1;
     }
     int abl_seq() const { return sqs.empty() || sq_pt < 0 || sq_pt >= (int) abl_on.size() ? 0 : sq_pt; }
     bool abl_row(int seq) const { return seq >= 0 && seq < (int) abl_on.size() && abl_on[(size_t) seq] != 0; }
@@ -3721,15 +3761,22 @@ struct Model::Impl {
             CK(mem_info(&d.free0, &d.total));
         }
         late_read();   // (#1026: what this PC's start and requests took after the plan before - kept free beside it)
-        // abliteration: the direction read once, a copy on every device (projected out at each hc_post: ablate())
+        // abliteration: the vector read once, its rows copied to every device (the writes and the folds project them:
+        // ablate_write() / ablate_fold())
         if (!o.ablate.empty() && !o.vision_only) {
-            abl_scale = o.ablate_scale;
-            if (!ablate::load_direction(o.ablate, o.ablate_layer, g.nl, abl_scale, abl_dir, abl_what, err)) return false;
-            if ((int) abl_dir.size() != g.dim) {
-                err = o.ablate + ": direction of " + std::to_string(abl_dir.size()) + " values, the model's dim is " +
+            ablate::Vector vec;
+            if (!ablate::load(o.ablate, o.ablate_layer, g.nl, o.ablate_scale, vec, err)) return false;
+            if (vec.dim != g.dim) {
+                err = o.ablate + ": direction of " + std::to_string(vec.dim) + " values, the model's dim is " +
                       std::to_string(g.dim);
                 return false;
             }
+            abl_dir = std::move(vec.r);
+            abl_rows = vec.rows;
+            abl_scale = vec.scale;
+            abl_fold = vec.fold_site;
+            abl_fit = vec.fitted;
+            abl_what = std::move(vec.what);
             for (Dev& d : devs) {
                 if (!dalloc(d, d.abl_r, abl_dir.size(), err)) return false;
                 CK(cudaSetDevice(d.id));
@@ -18845,7 +18892,7 @@ struct Model::Impl {
             CK(cudaStreamWaitEvent(s, c.ar_done, 0));
         } else if (nm > 1)
             chunk_allreduce(d, c, ab, mi, T * D, s);
-        ablate(d, c.acc, T, wp, s);
+        ablate_write(d, c.acc, l.il, true, T, wp, s);
         hc_post_inplace(c.acc, c.h, c.a_post, c.a_comb, D, H, T, s);
         prof_mark(d, 1);
         kick(s);   // (the attention submitted while the host queues the routing)
@@ -18946,8 +18993,9 @@ struct Model::Impl {
                 if (flow_ar_dma && nm > 2) chunk_allreduce(d, c, ab, mi, T * D, s);
                 else allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
             }
-            ablate(d, c.acc, T, wp, s);
+            ablate_write(d, c.acc, l.il, false, T, wp, s);
             hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
+            ablate_fold(d, c.h, l.il, T, wp, s);
             CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
             prof_mark(d, 3);
             kick(s);
@@ -18989,8 +19037,9 @@ struct Model::Impl {
         if (!run_vram(d, c, L0, l, l, b.data(), v_done, L0.pv_n, T, err)) return false;
         if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s);
         if (nm > 1) chunk_allreduce(d, c, ab, mi, T * D, s);
-        ablate(d, c.acc, T, wp, s);
+        ablate_write(d, c.acc, l.il, false, T, wp, s);
         hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
+        ablate_fold(d, c.h, l.il, T, wp, s);
         if (acc_dump != nullptr) {
             std::vector<float> av((size_t) T * (size_t) D);
             CK(cudaStreamSynchronize(s));
@@ -22775,7 +22824,7 @@ struct Model::Impl {
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         if (nm > 1) allreduce(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
         if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
-        ablate(d, d.ao, T, wp, s);
+        ablate_write(d, d.ao, l.il, true, T, wp, s);
         hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
@@ -23007,9 +23056,10 @@ struct Model::Impl {
             if (mi == 0 && l.mtp) st.draft_experts += (int64_t) T * l.k_exp;
             if (nm > 1) allreduce(d.moe_out, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
             if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
-            ablate(d, d.moe_out, T, wp, s);
+            ablate_write(d, d.moe_out, l.il, false, T, wp, s);
             hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
             std::swap(d.h, d.h2);
+            ablate_fold(d, d.h, l.il, T, wp, s);
             if (acc_dump != nullptr) {
                 std::vector<float> av((size_t) T * (size_t) D);
                 CK(cudaStreamSynchronize(s));
@@ -23141,9 +23191,10 @@ struct Model::Impl {
         }
         combine(d.ed, ents.empty() ? nullptr : d.cpu_part, d.sh_out, cm, T, D, d.moe_out, s);
         if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
-        ablate(d, d.moe_out, T, wp, s);
+        ablate_write(d, d.moe_out, l.il, false, T, wp, s);
         hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
+        ablate_fold(d, d.h, l.il, T, wp, s);
         if (acc_dump != nullptr) {
             std::vector<float> av((size_t) T * (size_t) D);
             CK(cudaStreamSynchronize(s));

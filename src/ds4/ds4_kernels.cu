@@ -524,6 +524,26 @@ __global__ void __launch_bounds__(1024) project_out_kernel(float* __restrict__ y
     for (int e = threadIdx.x; e < dim; e += blockDim.x) y[e] -= a * r[e];
 }
 
+// a GLP vector at the fold (ds4_ablate.hpp, glp.hook_point hc_fold_pre_engram): row t of the copy stream h loses the
+// component of the MEAN of its hc copies along r - m = mean_c h[t][c], h[t][c] -= scale * r (r . m) for every c, which
+// shifts that mean by exactly scale * (r . m) r.  A block a row; the copies are summed in a fixed order (0, 1, ...).
+__global__ void __launch_bounds__(1024) project_out_hc_kernel(float* __restrict__ h, const float* __restrict__ r,
+                                                              float scale, int dim, int hc) {
+    h += (size_t) blockIdx.x * (size_t) hc * dim;
+    const float inv = 1.0f / (float) hc;
+    float dot = 0.0f;
+    for (int e = threadIdx.x; e < dim; e += blockDim.x) {
+        float m = 0.0f;
+        for (int c = 0; c < hc; ++c) m += h[(size_t) c * dim + e];
+        dot += r[e] * (m * inv);
+    }
+    const float a = scale * block_sum(dot);
+    for (int e = threadIdx.x; e < dim; e += blockDim.x) {
+        const float g = a * r[e];
+        for (int c = 0; c < hc; ++c) h[(size_t) c * dim + e] -= g;
+    }
+}
+
 __global__ void hc_post_kernel(const float* __restrict__ y, const float* __restrict__ res,
                                const float* __restrict__ post, const float* __restrict__ comb, int dim, int hc,
                                float* __restrict__ out) {
@@ -4028,6 +4048,9 @@ void hc_post_inplace(const float* y, float* h, const float* post, const float* c
 }
 void project_out(float* y, const float* r, float scale, int dim, int T, cudaStream_t s) {
     if (T > 0) project_out_kernel<<<T, 1024, 0, s>>>(y, r, scale, dim);
+}
+void project_out_hc(float* h, const float* r, float scale, int dim, int hc, int T, cudaStream_t s) {
+    if (T > 0) project_out_hc_kernel<<<T, 1024, 0, s>>>(h, r, scale, dim, hc);
 }
 void hc_mix_scale(const float* h, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s) {
     pdl_launch(hc_mix_scale_kernel, T, kThreads, 0, s, h, hcdim, n_mix, eps, mixes);
