@@ -197,9 +197,10 @@ budget); no hipBLASLt table exists for `gfx1030`, so the prompt's projections st
 one small host-memory hop per token; `MAYA_GLM_P2P=1` sends it GPU to GPU instead where the cards have peer access
 (four V620s behind one PCIe switch do). Not measured on the cards yet.
 
-**What is checked without the cards.** Maya v1.1.85 with this fork's commits compiles its six engines (`maya`,
-`maya-ds4`, `maya-mm3`, `maya-hy4`, `maya-ik2`, `maya-ling`) for `gfx1030` alone with ROCm 7.2.0 (AMD's packages, the
-image's ROCm), through `./maya.sh --backend hip --build-only --hip-archs gfx1030` on a machine without GPUs. A static check that every kernel that needs WMMA or
+**What is checked without the cards.** Maya v1.2.3 with this fork's commits compiles its seven engines (`maya`,
+`maya-ds4`, `maya-mm3`, `maya-hy4`, `maya-ik2`, `maya-ling`, `maya-qwen4moe`) for `gfx1030` alone with ROCm 7.2.0
+(AMD's packages, the image's ROCm), through `./maya.sh --backend hip --build-only --hip-archs gfx1030` on a machine
+without GPUs. A static check that every kernel that needs WMMA or
 `sudot4` keeps a host-side guard RDNA 2 does not pass (the prompt attention's F32 path, the fused prompt experts,
 DeepSeek's `tc_ok()`) was made at v1.1.28. On the cards, run the checks of [Validation](#validation) on each one
 first (`HIP_VISIBLE_DEVICES=0`, then 1, 2, 3).
