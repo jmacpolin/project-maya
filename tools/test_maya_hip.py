@@ -1431,9 +1431,10 @@ class V620HostTests(unittest.TestCase):
                     ([target, *also], pc["archs"], pc["gpus"], pc["rocm"], pc["amd_found"]))):
             self.assertEqual(maya.build_only(self.a), 0)
         rocm = str(self.rocm.resolve())
-        # every engine of v1.1.85 in one build: GLM's (and Qwen's), DeepSeek's, MiniMax's, Hy4-Flash's, Inkling 2's, Ling's
-        self.assertEqual(built, [(["maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-ik2", "maya-ling"], ["gfx1030"], [],
-                                  rocm, [])])
+        # every engine of v1.2.3 in one build: GLM's (and Qwen's), DeepSeek's, MiniMax's, Hy4-Flash's, Inkling 2's, Ling's
+        # and Qwen4-35B-A3B's (maya-qwen4moe, ENGINE_TARGETS)
+        self.assertEqual(built, [(["maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-ik2", "maya-ling", "maya-qwen4moe"],
+                                  ["gfx1030"], [], rocm, [])])
         self.assertEqual(maya.EXE, self.root / "build-hip/maya")
         for bad in ("gfx90a", "", "gfx1030,gfx1036"):
             self.a.hip_archs = bad
