@@ -5275,20 +5275,38 @@ ABLATE_DIRECTIONS = {"glm": ("GLM-5.3-Flash", "peasantsmith/GLM-5.3-Flash-Maya-G
                      "minimax": ("MiniMax-M3.1-Flash", "peasantsmith/MiniMax-M3.1-Flash-Maya-GGUF"),
                      "ik2": ("Inkling-2-Mini", "peasantsmith/Inkling-2-Mini-Maya-GGUF")}
 ABLATE_DIR = "refusal-directions"
-ABLATE_MAX_BYTES = 1 << 20
+ABLATE_MAX_BYTES = 1 << 20          # a fitted direction (a few KB); also the download's --max-filesize
+ABLATE_GLP_MAX_BYTES = 1 << 23       # a GLP vector: a direction per layer (GLP-27 for DeepSeek is 544 KB)
 
 
 def ablate_direction_check(path: Path, model: str) -> str:
-    """"" when path is a direction file for model (a control vector GGUF with one 1-D F32 direction.1 and, when it
-    says, maya.ablate.model = model), else why not."""
+    """"" when path is a direction file for model, else why not: Maya's own fitted direction (a control vector GGUF
+    with one 1-D F32 direction.1 and, when it says, maya.ablate.model = model), or a GLP vector (docs/spec/GLP.md:
+    projective, one direction per layer, applied at the hc fold - the engine reads the layers, the strength and the
+    site from its keys and refuses what it cannot apply exactly, so this only rules out the files that could not
+    work at all)."""
     try:
-        if path.stat().st_size > ABLATE_MAX_BYTES:
-            return "too big for a direction file"
+        size = path.stat().st_size
         import gguf_reader as GR
         g = GR.GGUFFile(path)
     except Exception as e:  # noqa: BLE001  (a broken or partial file)
         return f"not a GGUF ({e})"
-    if g.metadata.get("general.architecture") != "controlvector":
+    md = g.metadata
+    if any(str(k).startswith("glp.") for k in md):   # a GLP vector, whatever model it is for: the engine checks that
+        if size > ABLATE_GLP_MAX_BYTES:
+            return "too big for a steering vector"
+        if md.get("glp.mode") != "project":
+            return f"a GLP vector of mode {md.get('glp.mode')!r}: Maya projects a direction out, it does not add one"
+        if md.get("glp.spec_version") != 3 or md.get("glp.hook_point") != "hc_fold_pre_engram":
+            return ("a GLP vector for another apply site (DeepSeek wants glp.spec_version 3 and glp.hook_point "
+                    "hc_fold_pre_engram)")
+        t = [x for x in g.tensors if str(x.name).startswith("direction.")]
+        if not t or any(len(x.shape) != 1 or x.type_name != "F32" for x in t):
+            return "a GLP vector with no one-dimensional F32 directions"
+        return ""
+    if size > ABLATE_MAX_BYTES:
+        return "too big for a direction file"
+    if md.get("general.architecture") != "controlvector":
         return "not a control vector"
     t = [x for x in g.tensors if x.name == "direction.1"]
     if len(t) != 1 or len(t[0].shape) != 1 or t[0].type_name != "F32":

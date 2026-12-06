@@ -127,11 +127,54 @@ std::vector<Kv> adapter_kv(float scale = 0.5f, float alpha = 2.0f) {
             kv_u32("abliterate.direction_layer", 22), kv_f32("abliterate.scale", scale)};
 }
 
+// a GLP vector (docs/spec/GLP.md): the glp.* keys and one F32 direction.N a layer.  Defaults: what
+// glp.deepseek-v41-flash-1017-GLP-27-L11-37-a3.5.gguf carries.
+std::vector<Kv> glp_kv(const char* mode = "project", int spec = 3, const char* hook = "hc_fold_pre_engram",
+                       int rank = 1, float alpha = 3.5f) {
+    std::vector<Kv> k = {kv_str("general.architecture", "controlvector"), kv_str("glp.mode", mode),
+                         kv_u32("glp.spec_version", (uint32_t) spec), kv_str("glp.hook_point", hook),
+                         kv_u32("glp.rank", (uint32_t) rank),
+                         kv_str("general.base_model.0.name", "DeepSeek-V4.1-Flash-1017"),
+                         kv_str("general.base_model.0.version", "1bae0e1088993b9b82de08f59de5be5a34e42170")};
+    if (alpha > 0.0f) k.push_back(kv_f32("glp.alpha_default", alpha));
+    return k;
+}
+std::vector<T> glp_tensors(const std::vector<int>& layers) {
+    std::vector<T> ts;
+    for (const int L : layers) ts.push_back({"direction." + std::to_string(L), {kDim}, dir((float) L)});
+    return ts;
+}
+void drop(std::vector<Kv>& k, const char* key) {
+    for (size_t i = 0; i < k.size(); ++i)
+        if (k[i].key == key) { k.erase(k.begin() + (long) i); return; }
+}
+
+bool loads_glp(const std::filesystem::path& p, int layer, int n_layer, float scale_in,
+               maya::ds4::ablate::Vector* out = nullptr) {
+    maya::ds4::ablate::Vector v;
+    std::string err;
+    const bool ok = maya::ds4::ablate::load(p.string(), layer, n_layer, scale_in, v, err);
+    if (!ok) std::printf("      (%s)\n", err.c_str());
+    if (out) *out = std::move(v);
+    return ok;
+}
+bool zero_row(const maya::ds4::ablate::Vector& v, int row) {
+    if (row < 0 || row >= v.rows) return false;
+    for (int i = 0; i < v.dim; ++i)
+        if (v.r[(size_t) row * v.dim + (size_t) i] != 0.0f) return false;
+    return true;
+}
+
 bool unit_along(const std::vector<float>& r, const std::vector<float>& d) {
     if (r.size() != d.size()) return false;
     double nd = 0, dot = 0, nr = 0;
     for (size_t i = 0; i < d.size(); ++i) nd += (double) d[i] * d[i], dot += (double) r[i] * d[i], nr += (double) r[i] * r[i];
     return std::fabs(nr - 1.0) < 1e-6 && std::fabs(dot / std::sqrt(nd) - 1.0) < 1e-6;
+}
+bool unit_row(const maya::ds4::ablate::Vector& v, int row, const std::vector<float>& d) {
+    if (row < 0 || row >= v.rows || v.dim != (int) d.size()) return false;
+    const std::vector<float> r(v.r.begin() + (long) row * v.dim, v.r.begin() + (long) (row + 1) * v.dim);
+    return unit_along(r, d);
 }
 
 bool loads(const std::filesystem::path& p, int layer, int n_layer, float scale_in, std::vector<float>* r_out = nullptr,
@@ -222,6 +265,80 @@ int main() {
               "abliterate.direction_layer out of int range: refused");
         check(!loads(mk(write("adscale", adapter_kv(-1.0f), adapter_tensors(2))), 0, 2, 0.0f),
               "a negative abliterate.scale: refused");
+    }
+
+    std::printf("GLP vectors\n");
+    {
+        // a 4-layer model, layers 1..3 steered: rows 0..4, the ones the file does not name zero
+        const auto good = mk(write("glp", glp_kv(), glp_tensors({1, 2, 3})));
+        maya::ds4::ablate::Vector v;
+        check(loads_glp(good, 0, 4, 0.0f, &v) && v.fold_site && !v.fitted && v.dim == kDim && v.rows == 5,
+              "a GLP vector: a row a layer, at the fold");
+        check(v.scale == 3.5f, "glp.alpha_default is its strength");
+        check(unit_row(v, 1, dir(1.0f)) && unit_row(v, 2, dir(2.0f)) && unit_row(v, 3, dir(3.0f)),
+              "direction.N is row N (no offset)");
+        check(zero_row(v, 0) && zero_row(v, 4), "a layer the file does not name keeps a zero row (a numeric no-op)");
+        loads_glp(good, 0, 4, 1.0f, &v);
+        check(v.scale == 1.0f, "--ablate-scale overrides glp.alpha_default");
+        // the published shape: layers 11..13 of a 40-layer model
+        const auto dsv = mk(write("glpdsv", glp_kv(), glp_tensors({11, 12, 13})));
+        check(loads_glp(dsv, 0, 40, 0.0f, &v) && v.rows == 41 && unit_row(v, 11, dir(11.0f)) && unit_row(v, 13, dir(13.0f))
+              && zero_row(v, 10) && zero_row(v, 40), "layers 11..13 of a 40-layer model: rows where they belong");
+        check(!loads_glp(mk(write("glpadddl", glp_kv(), glp_tensors({1, 2, 3}))), 2, 4, 0.0f),
+              "--ablate-layer with a GLP vector: refused, the file names its layers");
+        // what a reader must not guess
+        std::vector<Kv> k;
+        check(!loads_glp(mk(write("glpadd", glp_kv("add"), glp_tensors({1}))), 0, 4, 0.0f),
+              "glp.mode add: refused (adding a direction is not projecting one out)");
+        k = glp_kv(); drop(k, "glp.mode");
+        check(!loads_glp(mk(write("glpnomode", k, glp_tensors({1}))), 0, 4, 0.0f),
+              "glp.* keys without glp.mode: refused, not read as a control vector");
+        check(!loads_glp(mk(write("glpspec2", glp_kv("project", 2), glp_tensors({1}))), 0, 4, 0.0f),
+              "glp.spec_version 2 at a fold site: refused (version 3 says the site)");
+        check(!loads_glp(mk(write("glpspec4", glp_kv("project", 4), glp_tensors({1}))), 0, 4, 0.0f),
+              "glp.spec_version 4: refused (newer than this reader)");
+        check(!loads_glp(mk(write("glphook", glp_kv("project", 3, "residual_stream_post_layer"), glp_tensors({1}))),
+                           0, 4, 0.0f), "another glp.hook_point: refused rather than applied elsewhere");
+        k = glp_kv(); drop(k, "glp.hook_point");
+        check(!loads_glp(mk(write("glpnohook", k, glp_tensors({1}))), 0, 4, 0.0f),
+              "no glp.hook_point: refused (where it applies is not said)");
+        check(!loads_glp(mk(write("glprank", glp_kv("project", 3, "hc_fold_pre_engram", 2), glp_tensors({1}))),
+                           0, 4, 0.0f), "glp.rank 2: refused rather than applying direction 0 alone");
+        k = glp_kv(); k.push_back(kv_str("glp.layer_scales", "1:0.5"));
+        check(!loads_glp(mk(write("glplsc", k, glp_tensors({1}))), 0, 4, 0.0f), "glp.layer_scales: refused, not applied");
+        k = glp_kv(); k.push_back(kv_str("glp.dir_scales", "1.0,0.5"));
+        check(!loads_glp(mk(write("glpdsc", k, glp_tensors({1}))), 0, 4, 0.0f), "glp.dir_scales: refused, not applied");
+        check(!loads_glp(mk(write("glpnoalpha", glp_kv("project", 3, "hc_fold_pre_engram", 1, 0.0f),
+                                        glp_tensors({1}))), 0, 4, 0.0f), "no glp.alpha_default: refused");
+        check(!loads_glp(mk(write("glpzero", glp_kv(), glp_tensors({0, 1}))), 0, 4, 0.0f), "direction.0: refused");
+        check(!loads_glp(mk(write("glpdeep", glp_kv(), glp_tensors({1, 5}))), 0, 4, 0.0f),
+              "a direction above the model's layers: refused");
+        check(!loads_glp(mk(write("glpnone", glp_kv(), glp_tensors({}))), 0, 4, 0.0f), "no direction tensors: refused");
+        T wide{"direction.1", {kDim, 1}, dir(1.0f)};
+        check(!loads_glp(mk(write("glp2d", glp_kv(), {wide})), 0, 4, 0.0f),
+              "a direction that is not one-dimensional: refused");
+        {
+            std::vector<T> ts = glp_tensors({1});
+            ts.push_back({"direction.2", {kDim + 2}, std::vector<float>(kDim + 2, 0.2f)});
+            check(!loads_glp(mk(write("glpdim", glp_kv(), ts)), 0, 4, 0.0f),
+                  "two directions of different widths: refused");
+        }
+        {
+            std::vector<T> ts = glp_tensors({1});
+            ts.push_back({"direction.1.1", {kDim}, dir(4.0f)});
+            check(!loads_glp(mk(write("glpsub", glp_kv(), ts)), 0, 4, 0.0f),
+                  "a direction.1.1 (rank > 1) name: refused");
+        }
+        // and the files that were always taken: one row, projected by every write of every layer, as before
+        const auto cv = mk(write("cvlegacy", {kv_i32("controlvector.layer_count", 1)}, {{"direction.1", {kDim}, dir(1.0f)}}));
+        check(loads_glp(cv, 0, 4, 0.0f, &v) && !v.fold_site && v.fitted && v.rows == 1 && unit_row(v, 0, dir(1.0f)),
+              "a control vector through load(): one row, every write, unchanged");
+        {   // and by the engines that read one direction (maya-mm3, the GLM engine, maya-ik2): one of its layers
+            // projected out of every layer is not the vector, and a wrong one of those looks like an answer
+            check(!loads(mk(write("glponedir", glp_kv(), glp_tensors({1}))), 1, 4, 0.0f, &r, &s),
+                  "a GLP vector where one direction is read: refused, not one of its layers everywhere");
+            check(loads(cv, 0, 4, 0.0f, &r, &s), "a control vector: still read there");
+        }
     }
 
     for (const auto& p : made) {

@@ -20,6 +20,24 @@ import ablate_fit as AF  # noqa: E402
 import maya  # noqa: E402
 
 
+def write_glp(path, mode: str = "project", hook: str = "hc_fold_pre_engram", spec: int = 3,
+              layers=(11, 12, 13)):
+    """A GLP vector (docs/spec/GLP.md v3): one projective direction per layer, the layer, the strength and the site
+    in its glp.* keys - the shape msuiche's published vectors have. (The engine is the strict reader; this is what the
+    setup looks at.)"""
+    import gguf_writer as GW
+    w = GW.GGUFWriter()
+    w.add("general.architecture", "controlvector")
+    w.add("general.name", "DeepSeek-V4.1-Flash-1017 GLP-27")
+    w.add("glp.mode", mode)
+    w.add("glp.spec_version", spec, "u32")
+    w.add("glp.hook_point", hook)
+    w.add("glp.alpha_default", 3.5, "f32")
+    for n in layers:
+        w.add_f32(f"direction.{n}", np.ones(8, dtype=np.float32) * 0.3535533905932738)   # unit length
+    return w.write(path)
+
+
 class AblateStep(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -110,6 +128,19 @@ class AblateStep(unittest.TestCase):
         for model, repo in maya.ABLATE_DIRECTIONS.values():
             self.assertTrue(repo.startswith("peasantsmith/") and repo.endswith("-Maya-GGUF"), repo)
             self.assertTrue(repo.split("/")[1].startswith(model), (model, repo))
+
+    def test_a_glp_vector_is_taken(self):
+        """A GLP vector (docs/spec/GLP.md) is a direction file too: the setup accepts it, the engine reads the
+        layers, the strength and the site from its keys. One for another apply site or of another mode is not."""
+        glp = self.d / "glp.gguf"
+        self.assertEqual(maya.ablate_direction_check(write_glp(glp), "DeepSeek-V4.1-Flash"), "")
+        self.assertEqual(maya.ablate_direction_check(write_glp(self.d / "a.gguf", mode="add"), "DeepSeek-V4.1-Flash"),
+                         "a GLP vector of mode 'add': Maya projects a direction out, it does not add one")
+        self.assertIn("another apply site",
+                      maya.ablate_direction_check(write_glp(self.d / "b.gguf", hook="residual_stream_post_layer"),
+                                                  "DeepSeek-V4.1-Flash"))
+        self.assertIn("no one-dimensional F32 directions",
+                      maya.ablate_direction_check(write_glp(self.d / "c.gguf", layers=()), "DeepSeek-V4.1-Flash"))
 
 
 if __name__ == "__main__":

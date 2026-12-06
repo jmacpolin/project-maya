@@ -527,6 +527,10 @@ QWEN4MOE_ABLATE_BACKENDS = ("cpu",)
 # a model repo's direction file (phase 2: fitted and shipped by us): <Model>-refusal-direction.gguf - a control vector
 # GGUF (general.architecture "controlvector", direction.1 F32 [n_embd]) with maya.ablate.scale / .fit_layer / .model
 # / .fitted_on / .version metadata; the setup downloads it with the model and records it as cfg["ablate"]["file"]
+# A GLP vector (docs/spec/GLP.md: one direction per layer, its layers, its apply site and its strength in its glp.*
+# keys) can be named as cfg["ablate"]["file"] instead: maya-ds4 reads those and takes no --ablate-layer (ablate_args
+# drops it, the file names its own layers); the engines that read one direction refuse such a file.
+
 ABLATE_SUFFIX = "-refusal-direction.gguf"
 
 

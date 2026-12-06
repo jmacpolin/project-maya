@@ -4,6 +4,19 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## jmacpolin/project-maya, on v1.2.3 - 2026-12-06
+
+(This fork's change, written as v1.1.86 on the v1.1.85 line; upstream's own v1.1.86 is below.)
+
+DeepSeek-V4.1-Flash can now be steered with a published GLP vector: `--ablate` reads those files, so a multi-layer steering vector (a direction per layer) works without naming layers or strengths.
+
+- **GLP vectors on DeepSeek-V4.1-Flash** (`--ablate FILE`, [docs/spec/GLP.md](docs/spec/GLP.md) `glp.spec_version 3`). A GLP vector carries one direction per layer (`direction.11`, `direction.12`, ...) and says in its `glp.*` keys what to do with them: the mode, the apply site and the strength. `maya-ds4` reads the site the DeepSeek vectors are published for, `hc_fold_pre_engram`: layer N's direction is projected out of the mean of its hyper-connection copies at the fold that consumes that layer's MoE write, and its attention output writer is armed with the same row - the pair the site is defined with, since the fold alone under-doses. `glp.alpha_default` is the strength (`--ablate-scale` overrides it); the file names its layers, so `--ablate-layer` is refused with it. Published vectors are per model and gated on Hugging Face, e.g. `hf download msuiche/DeepSeek-V4.1-Flash-1017-abliterated-cyber-GLP-27-L11-37-a3.5` (544 KB, 27 directions over layers 11-37 at 3.5); name the file as `"ablate": {"file": ...}` and the per-request `ablate` switch offers it like any other direction file.
+- **Refused rather than guessed.** A reader that misreads a steering vector still prints answers, so a GLP vector is loaded only when this engine can do exactly what the file says: another `glp.spec_version` or `glp.hook_point`, `glp.mode add`, a rank above 1, per-layer or per-direction scales, a missing `glp.alpha_default`, `direction.0`, a direction of another width or one above the model's last layer are refusals, with the reason in the log. An engine that reads a single direction (the MiniMax and Inkling engines, the GLM engine) refuses a GLP vector instead of projecting one of its layers out of every layer.
+- **Dose for tool-calling traffic:** the published 3.5 is a refusal dose. Measured on another engine's deployment of this vector (vLLM, 4x DGX Spark): auto `tool_choice` at 3.5 scored 2/6 against 6/6 stock, prose where a call was asked, and 6/6 at 2.0 with the refusal effect kept - so `--ablate-scale 2` for traffic that calls tools. Not re-measured on Maya.
+- **Cost:** the projection of a fitted direction plus one block per row at each fold; the fitted-direction path is unchanged.
+- **Tests:** `tests/ds4_ablate_test.cpp` covers the GLP reader (the rows it builds, every refusal above, and control vectors and adapters loading as before) and `tools/test_setup_ablate.py` that the setup accepts a GLP file.
+- **Docs:** docs/SETTINGS.md describes GLP vectors under DeepSeek's `--ablate`.
+
 ## v1.2.3 - 2026-12-06
 
 A third round of speed for Qwen4-35B-A3B on its engine, maya-qwen4moe, led by Intel Arc: prompts are now read on
